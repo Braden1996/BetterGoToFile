@@ -12,6 +12,12 @@ import {
 } from "../src/config/scoring-presets";
 import { shouldIncludeGitignoredFile } from "../src/search/gitignored-visibility";
 import { decayFrecencyScore } from "../src/search/frecency-store";
+import {
+  createBasenameAcronym,
+  createLetterPresenceMask,
+  stripFinalExtension,
+  stripModuleRoleSuffix,
+} from "../src/search/lexical-path-features";
 import { formatDebugScoreDetail } from "../src/search/search-score-detail";
 import {
   scoreSearchCandidates,
@@ -385,14 +391,20 @@ async function scanRepositoryCandidates(
   return relativePaths.map((relativePath) => {
     const basename = path.posix.basename(relativePath);
     const directory = normalizeDirectory(path.posix.dirname(relativePath));
+    const searchBasename = basename.toLowerCase();
+    const searchPath = relativePath.toLowerCase();
 
     return {
       basename,
       directory,
       packageRoot: findNearestPackageRoot(directory, packageRootDirectories),
       relativePath,
-      searchBasename: basename.toLowerCase(),
-      searchPath: relativePath.toLowerCase(),
+      searchBasename,
+      searchBasenameAcronym: createBasenameAcronym(basename),
+      searchFilenameStem: stripFinalExtension(searchBasename),
+      searchModuleStem: stripModuleRoleSuffix(stripFinalExtension(searchBasename)),
+      searchLetterMask: createLetterPresenceMask(searchPath),
+      searchPath,
     };
   });
 }

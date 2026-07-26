@@ -24,4 +24,13 @@ describe("path glob matcher", () => {
     expect(matcher("src/path-glob.test.js")).toBe(true);
     expect(matcher("src/path-glob.test.mjs")).toBe(false);
   });
+
+  test("handles adversarial recursive glob chains without combinatorial backtracking", () => {
+    const matcher = createPathGlobMatcher(
+      `${Array.from({ length: 20 }, () => "**").join("/")}/target.ts`,
+    );
+    const nonMatchingPath = `${Array.from({ length: 40 }, (_, index) => `segment-${index}`).join("/")}/other.ts`;
+
+    expect(matcher(nonMatchingPath)).toBe(false);
+  });
 });

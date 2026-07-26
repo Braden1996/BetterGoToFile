@@ -17,6 +17,7 @@ export interface BetterGoToFileStatusPresentation {
     readonly lastRefreshStartedAt?: number;
     readonly lastRefreshCompletedAt?: number;
     readonly lastRefreshDurationMs?: number;
+    readonly lastRefreshError?: string;
     readonly lastRefreshKind?: "full" | "partial";
     readonly restoredSnapshotAt?: number;
     readonly lastPersistedSnapshotAt?: number;
@@ -38,6 +39,10 @@ export function formatBetterGoToFileStatusText(status: BetterGoToFileStatusPrese
     return `$(sync~spin) BGF ${count}`;
   }
 
+  if (status.index.lastRefreshError) {
+    return `$(warning) BGF ${count}`;
+  }
+
   if (status.index.isAtFileLimit) {
     return `$(warning) BGF ${count}`;
   }
@@ -56,7 +61,11 @@ export function formatBetterGoToFileStatusTooltip(
   const lines = [
     "**Better Go To File**",
     "",
-    status.index.isIndexing ? "$(sync~spin) Indexing workspace files" : "$(check) Index ready",
+    status.index.isIndexing
+      ? "$(sync~spin) Indexing workspace files"
+      : status.index.lastRefreshError
+        ? `$(warning) Index refresh failed: ${status.index.lastRefreshError}`
+        : "$(check) Index ready",
     formatIndexSourceLine(status),
     `Files indexed: ${formatInteger(status.index.indexedFileCount)}`,
     `Workspace folders: ${formatInteger(status.index.workspaceFolderCount)}`,
@@ -105,7 +114,7 @@ function formatContributorRelationshipLines(
   const snapshot = relationshipStatus.primarySnapshot;
 
   if (!snapshot) {
-    lines.push("Loading contributor relationships...");
+    lines.push("Contributor analysis loads on demand.");
 
     return lines;
   }

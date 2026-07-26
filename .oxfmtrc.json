@@ -1,3 +1,3 @@
 {
-  "ignorePatterns": ["out/**", ".vscode-test/**", ".npm-cache/**"]
+  "ignorePatterns": ["out/**", ".vscode-test/**", ".npm-cache/**", ".agents/skills/**"]
 }

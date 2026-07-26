@@ -27,12 +27,15 @@ describe("formatDebugScoreDetail", () => {
       gitPrior: {
         total: 290,
         rawPrior: 5,
+        contributorPrior: 3,
+        sessionPrior: 2,
         ambiguity: 0.63,
       },
     };
 
     expect(formatDebugScoreDetail(5_502, breakdown)).toBe(
-      "score 5,502 | lex 4,802 [config base exact, core pkg prefix, +1 more matches, structure +144, length -18] | ctx +410 [tracked +120, open +170, same-dir +110, +1 more] | git +290 [prior 5, amb 0.63]",
+      "score 5,502 | lex 4,802 [config base exact, core pkg prefix, +1 more matches, structure +144, length -18] | ctx +410 [tracked +120, open +170, same-dir +110, +1 more] | git +290 [prior 5, contributor 3, session 2, amb 0.63]",
     );
+    expect(formatDebugScoreDetail(5_502, breakdown, { full: true }).includes("more")).toBe(false);
   });
 });

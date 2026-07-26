@@ -8,3 +8,5 @@ rulesync.local.jsonc
 .npm-cache
 .DS_Store
 .vscode-test
+nvim.log
+dist

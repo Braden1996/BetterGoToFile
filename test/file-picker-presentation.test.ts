@@ -1,14 +1,100 @@
 import { describe, expect, test } from "bun:test";
 import {
+  canPublishFilePickerResultSet,
+  FilePickerResultPublication,
   formatFilePickerTitle,
   getPendingFilePickerItem,
   shouldLockFilePickerEntries,
+  shouldRetryUnpublishedFilePickerRevision,
+  shouldSynchronizeFilePickerAccept,
 } from "../src/app/commands/file-picker-presentation";
 
 describe("file picker presentation", () => {
   test("shows a searching title while picker work is in progress", () => {
     expect(formatFilePickerTitle(true)).toBe("Better Go To File - Searching...");
     expect(formatFilePickerTitle(false)).toBe("Better Go To File");
+  });
+
+  test("publishes at most one result set for each input revision", () => {
+    const publication = new FilePickerResultPublication();
+
+    expect(publication.tryPublish(0)).toBe(true);
+    expect(publication.tryPublish(0)).toBe(false);
+
+    const nextRevision = publication.beginInputRevision();
+
+    expect(nextRevision).toBe(1);
+    expect(publication.tryPublish(0)).toBe(false);
+    expect(publication.tryPublish(nextRevision)).toBe(true);
+    expect(publication.tryPublish(nextRevision)).toBe(false);
+  });
+
+  test("lets an unpublished initial revision wait for usable entries", () => {
+    const publication = new FilePickerResultPublication();
+
+    expect(publication.canPublish(0)).toBe(true);
+    expect(publication.published).toBeUndefined();
+    expect(publication.isInitialRevisionPending).toBe(true);
+    expect(publication.canPublish(0)).toBe(true);
+    expect(publication.tryPublish(0)).toBe(true);
+    expect(publication.isInitialRevisionPending).toBe(false);
+  });
+
+  test("treats repeated textual input as distinct revisions", () => {
+    const publication = new FilePickerResultPublication();
+    const firstRevision = publication.beginInputRevision();
+
+    expect(publication.tryPublish(firstRevision)).toBe(true);
+
+    const secondRevision = publication.beginInputRevision();
+
+    expect(secondRevision).toBe(firstRevision + 1);
+    expect(publication.canPublish(secondRevision)).toBe(true);
+    expect(publication.isInitialRevisionPending).toBe(false);
+  });
+
+  test("synchronizes acceptance only for an unpublished or queued input revision", () => {
+    expect(shouldSynchronizeFilePickerAccept(2, 2, false)).toBe(false);
+    expect(shouldSynchronizeFilePickerAccept(1, 2, false)).toBe(true);
+    expect(shouldSynchronizeFilePickerAccept(2, 2, true)).toBe(true);
+  });
+
+  test("retries only an unpublished revision that never had publishable entries", () => {
+    expect(shouldRetryUnpublishedFilePickerRevision(undefined, 0, undefined, undefined)).toBe(true);
+    expect(shouldRetryUnpublishedFilePickerRevision(undefined, 2, 2, false)).toBe(true);
+    expect(shouldRetryUnpublishedFilePickerRevision(undefined, 2, 2, true)).toBe(false);
+    expect(shouldRetryUnpublishedFilePickerRevision(2, 2, 2, false)).toBe(false);
+    expect(shouldRetryUnpublishedFilePickerRevision(1, 2, 1, false)).toBe(false);
+  });
+
+  test("publishes cached entries without waiting for optional ranking inputs", () => {
+    expect(
+      canPublishFilePickerResultSet({
+        hasEntries: true,
+        isWorkspaceIndexReady: false,
+        isIndexing: true,
+        isRestoringSnapshot: true,
+      }),
+    ).toBe(true);
+  });
+
+  test("waits without a loading result until an empty index is settled", () => {
+    expect(
+      canPublishFilePickerResultSet({
+        hasEntries: false,
+        isWorkspaceIndexReady: false,
+        isIndexing: true,
+        isRestoringSnapshot: false,
+      }),
+    ).toBe(false);
+    expect(
+      canPublishFilePickerResultSet({
+        hasEntries: false,
+        isWorkspaceIndexReady: true,
+        isIndexing: false,
+        isRestoringSnapshot: false,
+      }),
+    ).toBe(true);
   });
 
   test("shows a loading row while the index is still warming up", () => {
@@ -69,7 +155,7 @@ describe("file picker presentation", () => {
     ).toBeUndefined();
   });
 
-  test("keeps cached entries hidden while specific ranking inputs are still loading", () => {
+  test("shows cached entries while optional contributor history is still loading", () => {
     expect(
       getPendingFilePickerItem({
         currentSource: "cache",
@@ -77,20 +163,15 @@ describe("file picker presentation", () => {
         isIndexing: true,
         isRestoringSnapshot: false,
         pickerReadiness: createPickerReadiness({
-          isReady: false,
-          isGitTrackingReady: false,
+          isReady: true,
           isContributorRelationshipsReady: false,
         }),
         query: "button",
       }),
-    ).toEqual({
-      label: "Searching workspace files...",
-      description: "Waiting for Git status and contributor history before showing cached results.",
-      alwaysShow: true,
-    });
+    ).toBeUndefined();
   });
 
-  test("lists all pending ranking inputs while the picker is still warming up", () => {
+  test("waits for the lightweight ranking inputs but not contributor history", () => {
     expect(
       getPendingFilePickerItem({
         currentSource: "empty",
@@ -108,10 +189,25 @@ describe("file picker presentation", () => {
       }),
     ).toEqual({
       label: "Loading workspace files...",
-      description:
-        "Waiting for workspace index, recent visits, Git status, and contributor history.",
+      description: "Waiting for workspace index, recent visits, and Git status.",
       alwaysShow: true,
     });
+  });
+
+  test("shows cached entries before optional ranking inputs are ready", () => {
+    expect(
+      getPendingFilePickerItem({
+        currentSource: "cache",
+        hasEntries: true,
+        isIndexing: false,
+        isRestoringSnapshot: false,
+        pickerReadiness: createPickerReadiness({
+          isReady: false,
+          isGitTrackingReady: false,
+        }),
+        query: "button",
+      }),
+    ).toBeUndefined();
   });
 
   test("keeps cached entries unlocked while the live refresh is still running", () => {

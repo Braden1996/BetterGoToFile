@@ -4,6 +4,8 @@ import {
   buildContributorRelationshipGraph,
   collectMeaningfulAreaPrefixes,
   createContributorIdentity,
+  rankContributorFiles,
+  rankFileExperts,
   rankContributorRelationships,
   scoreContributorFile,
   type ContributorTouch,
@@ -57,7 +59,7 @@ describe("collectMeaningfulAreaPrefixes", () => {
 });
 
 describe("buildContributorRelationshipGraph", () => {
-  test("merges self aliases into one contributor profile", () => {
+  test("does not absorb a same-name ordinary contributor into configured self", () => {
     const graph = buildContributorRelationshipGraph(
       [
         createTouch({
@@ -93,13 +95,12 @@ describe("buildContributorRelationshipGraph", () => {
     );
 
     expect(graph.currentContributorKey).toBe("email:braden1996@hotmail.co.uk");
-    expect(graph.contributors.map((summary) => summary.contributor.key)).toEqual([
-      "email:braden1996@hotmail.co.uk",
-      "email:alex@attio.com",
-    ]);
-    expect(currentSummary?.touchedCommitCount).toBe(2);
+    expect(new Set(graph.contributors.map((summary) => summary.contributor.key))).toEqual(
+      new Set(["email:alex@attio.com", "email:braden1996@hotmail.co.uk", "email:braden@attio.com"]),
+    );
+    expect(currentSummary?.touchedCommitCount).toBe(1);
     expect(graph.contributorFiles.get("email:braden1996@hotmail.co.uk")).toEqual(
-      new Set(["src/app.ts", "src/search.ts"]),
+      new Set(["src/app.ts"]),
     );
   });
 
@@ -182,6 +183,405 @@ describe("buildContributorRelationshipGraph", () => {
     expect(adamSummary?.touchedCommitCount).toBe(2);
     expect(adamSummary?.touchedFileCount).toBe(2);
     expect(adamSummary?.contributor.email).toBe("adam@attio.com");
+  });
+
+  test("collapses GitHub EMU and corporate plus signatures deterministically", () => {
+    const touches = [
+      createTouch({
+        ageDays: 2,
+        email: "dom.hillier@isembard.com",
+        name: "Dom Hillier",
+        touchedPaths: ["src/dom.ts"],
+      }),
+      createTouch({
+        ageDays: 1,
+        email: "215707283+dom-hillier_isembard@users.noreply.github.com",
+        name: "dom-hillier_isembard",
+        touchedPaths: ["src/dom-graphite.ts"],
+      }),
+      createTouch({
+        ageDays: 2,
+        email: "christian.mccaffery@isembard.com",
+        name: "Christian McCaffery",
+        touchedPaths: ["src/christian.ts"],
+      }),
+      createTouch({
+        ageDays: 1,
+        email: "christian.mccaffery+isembard@isembard.com",
+        name: "christian-mccaffery_isembard",
+        touchedPaths: ["src/christian-graphite.ts"],
+      }),
+      createTouch({
+        ageDays: 2,
+        email: "mark.riley@isembard.com",
+        name: "Mark Riley",
+        touchedPaths: ["src/mark.ts"],
+      }),
+      createTouch({
+        ageDays: 1,
+        email: "240491851+mark-riley_isembard@users.noreply.github.com",
+        name: "mark-riley_isembard",
+        touchedPaths: ["src/mark-graphite.ts"],
+      }),
+      createTouch({
+        ageDays: 2,
+        email: "braden.marshall@isembard.com",
+        name: "Braden Marshall",
+        touchedPaths: ["src/braden.ts"],
+      }),
+      createTouch({
+        ageDays: 1,
+        email: "braden.marshall+isembard@isembard.com",
+        name: "braden-marshall_isembard",
+        touchedPaths: ["src/braden-graphite.ts"],
+      }),
+      createTouch({
+        ageDays: 2,
+        email: "tom.hall@isembard.com",
+        name: "Tom Hall",
+        touchedPaths: ["src/tom.ts"],
+      }),
+      createTouch({
+        ageDays: 1,
+        email: "tom.hall@isembard.com",
+        name: "tom-hall_isembard",
+        touchedPaths: ["src/tom-graphite.ts"],
+      }),
+    ];
+    const graph = buildContributorRelationshipGraph(touches, {
+      nowMs: NOW_MS,
+    });
+    const reversedGraph = buildContributorRelationshipGraph([...touches].reverse(), {
+      nowMs: NOW_MS,
+    });
+    const summarize = (candidateGraph: typeof graph): readonly string[][] =>
+      candidateGraph.contributors
+        .map((summary) => [
+          summary.contributor.key,
+          summary.contributor.name,
+          summary.contributor.email ?? "",
+          String(summary.touchedCommitCount),
+          String(summary.touchedFileCount),
+        ])
+        .sort(([leftKey], [rightKey]) => (leftKey ?? "").localeCompare(rightKey ?? ""));
+    const expected = [
+      [
+        "email:braden.marshall@isembard.com",
+        "Braden Marshall",
+        "braden.marshall@isembard.com",
+        "2",
+        "2",
+      ],
+      [
+        "email:christian.mccaffery@isembard.com",
+        "Christian McCaffery",
+        "christian.mccaffery@isembard.com",
+        "2",
+        "2",
+      ],
+      ["email:dom.hillier@isembard.com", "Dom Hillier", "dom.hillier@isembard.com", "2", "2"],
+      ["email:mark.riley@isembard.com", "Mark Riley", "mark.riley@isembard.com", "2", "2"],
+      ["email:tom.hall@isembard.com", "Tom Hall", "tom.hall@isembard.com", "2", "2"],
+    ];
+
+    expect(summarize(graph)).toEqual(expected);
+    expect(summarize(reversedGraph)).toEqual(expected);
+    expect(
+      graph.identitiesByKey.has("email:215707283+dom-hillier_isembard@users.noreply.github.com"),
+    ).toBe(false);
+    expect(graph.identitiesByKey.has("email:christian.mccaffery+isembard@isembard.com")).toBe(
+      false,
+    );
+    expect(graph.contributorFiles.get("email:mark.riley@isembard.com")).toEqual(
+      new Set(["src/mark.ts", "src/mark-graphite.ts"]),
+    );
+    expect(
+      graph.contributorCommitCounts.has(
+        "email:240491851+mark-riley_isembard@users.noreply.github.com",
+      ),
+    ).toBe(false);
+    expect(
+      graph.contributorFileSlowWeights.has(
+        "email:240491851+mark-riley_isembard@users.noreply.github.com",
+      ),
+    ).toBe(false);
+  });
+
+  test("uses the canonical identity when a generated signature is the configured contributor", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 2,
+          email: "christian.mccaffery+isembard@isembard.com",
+          name: "christian-mccaffery_isembard",
+          touchedPaths: ["src/graphite.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "christian.mccaffery@isembard.com",
+          name: "Christian McCaffery",
+          touchedPaths: ["src/local.ts"],
+        }),
+      ],
+      {
+        currentContributor: {
+          email: "christian.mccaffery+isembard@isembard.com",
+          name: "christian-mccaffery_isembard",
+        },
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(graph.currentContributorKey).toBe("email:christian.mccaffery@isembard.com");
+    expect(graph.contributors.length).toBe(1);
+    expect(graph.contributors[0]?.contributor.name).toBe("Christian McCaffery");
+    expect(graph.contributors[0]?.touchedCommitCount).toBe(2);
+    expect(graph.contributors[0]?.touchedFileCount).toBe(2);
+    expect(rankContributorRelationships(graph, graph.currentContributorKey ?? "")).toEqual([]);
+
+    const profile = buildContributorSearchProfile(graph, graph.currentContributorKey ?? "");
+
+    expect(profile).toBeDefined();
+
+    if (!profile) {
+      throw new Error("Expected a contributor search profile");
+    }
+
+    expect(scoreContributorFile(profile, "src/graphite.ts").filePrior).toBeGreaterThan(0);
+    expect(scoreContributorFile(profile, "src/graphite.ts").ownerPrior).toBeGreaterThan(0);
+    expect(scoreContributorFile(profile, "src/local.ts").filePrior).toBeGreaterThan(0);
+    expect(scoreContributorFile(profile, "src/local.ts").ownerPrior).toBeGreaterThan(0);
+  });
+
+  test("uses structural EMU evidence to disambiguate identical display names", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 1,
+          email: "john.smith@alpha.com",
+          name: "John Smith",
+          touchedPaths: ["src/john-alpha.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "john.smith@beta.com",
+          name: "John Smith",
+          touchedPaths: ["src/john-beta.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "111+john-smith_alpha@users.noreply.github.com",
+          name: "John Smith",
+          touchedPaths: ["src/john-alpha-emu.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+      },
+    );
+    const summariesByKey = new Map(
+      graph.contributors.map((summary) => [summary.contributor.key, summary]),
+    );
+
+    expect(graph.contributors.length).toBe(2);
+    expect(summariesByKey.get("email:john.smith@alpha.com")?.touchedCommitCount).toBe(2);
+    expect(summariesByKey.get("email:john.smith@beta.com")?.touchedCommitCount).toBe(1);
+  });
+
+  test("collapses single-token GitHub EMU and corporate plus signatures", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 3,
+          email: "alice@isembard.com",
+          name: "Alice",
+          touchedPaths: ["src/alice.ts"],
+        }),
+        createTouch({
+          ageDays: 2,
+          email: "alice+isembard@isembard.com",
+          name: "alice_isembard",
+          touchedPaths: ["src/alice-plus.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "333+alice_isembard@users.noreply.github.com",
+          name: "alice_isembard",
+          touchedPaths: ["src/alice-emu.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(graph.contributors.length).toBe(1);
+    expect(graph.contributors[0]?.contributor).toEqual(
+      createContributorIdentity("Alice", "alice@isembard.com"),
+    );
+    expect(graph.contributors[0]?.touchedCommitCount).toBe(3);
+    expect(graph.contributors[0]?.touchedFileCount).toBe(3);
+  });
+
+  test("keeps ambiguous and merely fuzzy signatures separate", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 1,
+          email: "john.smith@alpha.com",
+          name: "John Smith",
+          touchedPaths: ["src/john-alpha.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "john.smith@beta.com",
+          name: "John Smith",
+          touchedPaths: ["src/john-beta.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "sales@example.com",
+          name: "Support",
+          touchedPaths: ["src/support.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "sales+alice@example.com",
+          name: "Alice",
+          touchedPaths: ["src/alice.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "mark.riley@isembard.com",
+          name: "Mark Riley",
+          touchedPaths: ["src/mark.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "123+mark-riles_isembard@users.noreply.github.com",
+          name: "mark-riles_isembard",
+          touchedPaths: ["src/mark-riles.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "dom.hillier@otherco.com",
+          name: "Dom Hillier",
+          touchedPaths: ["src/dom.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "456+dom-hillier_isembard@users.noreply.github.com",
+          name: "dom-hillier_isembard",
+          touchedPaths: ["src/dom-emu.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(graph.contributors.length).toBe(8);
+    expect(graph.contributors.map((summary) => summary.touchedCommitCount)).toEqual(
+      Array.from({ length: 8 }, () => 1),
+    );
+  });
+
+  test("does not attach two different GitHub accounts to one ordinary identity", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 1,
+          email: "alex.doe@isembard.com",
+          name: "Alex Doe",
+          touchedPaths: ["src/alex.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "111+alex-doe@users.noreply.github.com",
+          name: "Alex Doe",
+          touchedPaths: ["src/alex-one.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "222+alex-doe@users.noreply.github.com",
+          name: "Alex Doe",
+          touchedPaths: ["src/alex-two.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(graph.contributors.length).toBe(3);
+    expect(graph.contributors.map((summary) => summary.touchedCommitCount)).toEqual([1, 1, 1]);
+  });
+
+  test("does not bridge two ordinary identities through one renamed GitHub account", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 1,
+          email: "alex.doe@alpha.com",
+          name: "Alex Doe",
+          touchedPaths: ["src/alex.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "111+alex-doe_alpha@users.noreply.github.com",
+          name: "alex-doe_alpha",
+          touchedPaths: ["src/alex-emu.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "sam.roe@beta.com",
+          name: "Sam Roe",
+          touchedPaths: ["src/sam.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "111+sam-roe_beta@users.noreply.github.com",
+          name: "sam-roe_beta",
+          touchedPaths: ["src/sam-emu.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(graph.contributors.length).toBe(3);
+    expect(
+      graph.contributors
+        .map((summary) => summary.touchedCommitCount)
+        .sort((left, right) => left - right),
+    ).toEqual([1, 1, 2]);
+  });
+
+  test("keeps renamed GitHub noreply signatures linked by numeric account ID", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 2,
+          email: "987+old-handle@users.noreply.github.com",
+          name: "Old Handle",
+          touchedPaths: ["src/old.ts"],
+        }),
+        createTouch({
+          ageDays: 1,
+          email: "987+new-handle@users.noreply.github.com",
+          name: "New Handle",
+          touchedPaths: ["src/new.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(graph.contributors.length).toBe(1);
+    expect(graph.contributors[0]?.touchedCommitCount).toBe(2);
+    expect(graph.contributors[0]?.touchedFileCount).toBe(2);
   });
 });
 
@@ -832,5 +1232,69 @@ describe("buildContributorSearchProfile", () => {
 
     expect(sameDomainScore.areaPrior).toBeGreaterThan(otherDomainScore.areaPrior);
     expect(sameDomainScore.total).toBeGreaterThan(otherDomainScore.total);
+  });
+});
+
+describe("contributor navigation evidence", () => {
+  test("ranks canonical file experts from recent and durable lineage weights", () => {
+    const filePath = "packages/app/src/feature.ts";
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 1,
+          email: "recent@example.com",
+          name: "Recent Expert",
+          touchedPaths: [filePath],
+        }),
+        createTouch({
+          ageDays: 120,
+          email: "durable@example.com",
+          name: "Durable Expert",
+          touchedPaths: [filePath],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+        trackedPaths: new Set(["packages/app/package.json", filePath]),
+      },
+    );
+    const experts = rankFileExperts(graph, filePath);
+
+    expect(experts.length).toBe(2);
+    expect(experts[0]?.contributor.email).toBe("recent@example.com");
+    expect(experts[0]?.expertiseScore).toBe(1);
+    expect(experts[1]?.expertiseScore).toBeGreaterThan(0);
+    expect(new Set(experts.map(({ contributor }) => contributor.key)).size).toBe(2);
+  });
+
+  test("returns a normalized deterministic file list for one contributor", () => {
+    const graph = buildContributorRelationshipGraph(
+      [
+        createTouch({
+          ageDays: 1,
+          email: "expert@example.com",
+          name: "Expert",
+          touchedPaths: ["src/recent.ts"],
+        }),
+        createTouch({
+          ageDays: 60,
+          email: "expert@example.com",
+          name: "Expert",
+          touchedPaths: ["src/older.ts"],
+        }),
+      ],
+      {
+        nowMs: NOW_MS,
+        trackedPaths: new Set(["src/recent.ts", "src/older.ts"]),
+      },
+    );
+    const files = rankContributorFiles(graph, "email:expert@example.com");
+
+    expect(files.map(({ path }) => path)).toEqual(["src/recent.ts", "src/older.ts"]);
+    expect(files[0]?.relevanceScore).toBe(1);
+    expect(files[1]?.relevanceScore).toBeGreaterThan(0);
+    expect(
+      rankContributorFiles(graph, "email:expert@example.com", 1).map(({ path }) => path),
+    ).toEqual(["src/recent.ts"]);
   });
 });

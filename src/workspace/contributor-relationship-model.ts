@@ -21,9 +21,25 @@ const FILE_LINEAGE_PREFIX = "lineage:";
 const FILE_SLOW_HALF_LIFE_DAYS = 120;
 const GENERATED_PATH_PATTERN =
   /(?:^|\/)(?:dist|build|coverage|generated|gen|vendor|storybook-static)(?:\/|$)|(?:^|\/)[^/]+\.(?:lock|min\.js|snap)$/i;
+const EMU_SHORTCODE_PATTERN = /^[a-z0-9]{3,8}$/;
+const GITHUB_NOREPLY_DOMAIN = "users.noreply.github.com";
+const GITHUB_NUMERIC_ACCOUNT_PATTERN = /^\d+$/;
+const GITHUB_EMU_USERNAME_PATTERN = /^(.+)_([a-z0-9]{3,8})$/;
 const MAX_RELEVANT_FILES_PER_COMMIT = 512;
 const MECHANICAL_MESSAGE_PATTERN =
   /\b(?:lint|format|prettier|eslint|codemod|mechanical|autofix|snapshot|lockfile|line endings?|line-ending normalization)\b/i;
+const MULTI_PART_DOMAIN_LABELS = new Set(["ac", "co", "com", "edu", "gov", "net", "org"]);
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "hotmail.com",
+  "icloud.com",
+  "live.com",
+  "outlook.com",
+  "proton.me",
+  "protonmail.com",
+  "yahoo.com",
+]);
 const RECENT_COMMIT_WINDOW_DAYS = 30;
 const RELATIONSHIP_FAST_WEIGHT = 0.7;
 const RELATIONSHIP_SLOW_WEIGHT = 0.3;
@@ -101,9 +117,20 @@ export interface ContributorRelationshipGraph {
   readonly contributorAreaSlowNorms: ReadonlyMap<string, number>;
   readonly contributorBroadnesses: ReadonlyMap<string, number>;
   readonly currentPathToLineageKey: ReadonlyMap<string, string>;
+  readonly currentPathByLineageKey: ReadonlyMap<string, string>;
   readonly identitiesByKey: ReadonlyMap<string, ContributorIdentity>;
   readonly currentContributorKey?: string;
 }
+
+export type ContributorNavigationGraph = Pick<
+  ContributorRelationshipGraph,
+  | "contributors"
+  | "contributorFileFastWeights"
+  | "contributorFileSlowWeights"
+  | "currentPathByLineageKey"
+  | "currentPathToLineageKey"
+  | "identitiesByKey"
+>;
 
 export interface ContributorSearchProfile {
   readonly areaMetadata: AreaMetadata;
@@ -114,6 +141,25 @@ export interface ContributorSearchProfile {
   readonly teammateCount: number;
   readonly teamAreaWeights: ReadonlyMap<string, number>;
   readonly teamFileWeights: ReadonlyMap<string, number>;
+}
+
+interface RankedFileExpert {
+  readonly broadness: number;
+  readonly contributor: ContributorIdentity;
+  readonly durableWeight: number;
+  readonly expertiseScore: number;
+  readonly lastCommitAgeDays: number;
+  readonly recentCommitCount: number;
+  readonly recentWeight: number;
+  readonly touchedCommitCount: number;
+  readonly touchedFileCount: number;
+}
+
+interface RankedContributorFile {
+  readonly durableWeight: number;
+  readonly path: string;
+  readonly recentWeight: number;
+  readonly relevanceScore: number;
 }
 
 interface ContributorFilePrior {
@@ -166,6 +212,32 @@ interface ContributorAliasResolution {
   readonly rawKeysByRawKey: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+interface ContributorEmailParts {
+  readonly domain: string;
+  readonly localPart: string;
+}
+
+interface GitHubNoreplyIdentity {
+  readonly accountId?: string;
+  readonly emuIdentity?: {
+    readonly personStem: string;
+    readonly shortcode: string;
+  };
+  readonly username: string;
+}
+
+interface RawContributorIdentityVariant {
+  readonly contributor: ContributorIdentity;
+  readonly touchCount: number;
+}
+
+interface ValidatedPlusContributorAlias {
+  readonly baseRawKey: string;
+  readonly personStem: string;
+  readonly rawKey: string;
+  readonly shortcode: string;
+}
+
 interface NormalizedTouchFiles {
   readonly files: readonly NormalizedContributorFile[];
   readonly relevantRawTouchedFiles: readonly RawTouchedFile[];
@@ -214,14 +286,35 @@ export function buildContributorRelationshipGraph(
     trackedPaths ? [...trackedPaths] : collectAreaMetadataPaths(touches),
     packageRootDirectories,
   );
+  const rawIdentityVariantsByKey = new Map<string, Map<string, RawContributorIdentityVariant>>();
+
+  for (const touch of touches) {
+    let variants = rawIdentityVariantsByKey.get(touch.contributor.key);
+
+    if (!variants) {
+      variants = new Map<string, RawContributorIdentityVariant>();
+      rawIdentityVariantsByKey.set(touch.contributor.key, variants);
+    }
+
+    const variantKey = `${touch.contributor.name}\u001f${touch.contributor.email ?? ""}`;
+    const existingVariant = variants.get(variantKey);
+
+    variants.set(variantKey, {
+      contributor: touch.contributor,
+      touchCount: (existingVariant?.touchCount ?? 0) + 1,
+    });
+  }
+
   const rawIdentitiesByKey = new Map<string, ContributorIdentity>();
   const rawTouchCountsByKey = new Map<string, number>();
 
-  for (const touch of touches) {
-    rawIdentitiesByKey.set(touch.contributor.key, touch.contributor);
+  for (const [rawKey, variants] of rawIdentityVariantsByKey) {
+    const variantList = [...variants.values()];
+
+    rawIdentitiesByKey.set(rawKey, pickCanonicalRawIdentity(variantList));
     rawTouchCountsByKey.set(
-      touch.contributor.key,
-      (rawTouchCountsByKey.get(touch.contributor.key) ?? 0) + 1,
+      rawKey,
+      variantList.reduce((sum, variant) => sum + variant.touchCount, 0),
     );
   }
 
@@ -437,6 +530,7 @@ export function buildContributorRelationshipGraph(
         lineageKey,
       ]),
     ),
+    currentPathByLineageKey: new Map(lineageCurrentPaths),
     identitiesByKey,
     currentContributorKey: selfContributor.contributor?.key,
   };
@@ -546,6 +640,181 @@ export function scoreContributorFile(
   };
 }
 
+export function rankFileExperts(
+  graph: ContributorNavigationGraph,
+  filePath: string,
+): readonly RankedFileExpert[] {
+  const lineageKey = graph.currentPathToLineageKey.get(filePath);
+
+  if (!lineageKey) {
+    return [];
+  }
+
+  const weightedExperts = graph.contributors.flatMap((summary) => {
+    const recentWeight =
+      graph.contributorFileFastWeights.get(summary.contributor.key)?.get(lineageKey) ?? 0;
+    const durableWeight =
+      graph.contributorFileSlowWeights.get(summary.contributor.key)?.get(lineageKey) ?? 0;
+    const rawScore = (1.4 * recentWeight + durableWeight) * (1 - 0.25 * summary.broadness);
+
+    return rawScore > 0
+      ? [
+          {
+            rawScore,
+            summary,
+            recentWeight,
+            durableWeight,
+          },
+        ]
+      : [];
+  });
+  const maxScore = weightedExperts.reduce(
+    (maximum, { rawScore }) => Math.max(maximum, rawScore),
+    0,
+  );
+
+  return weightedExperts
+    .map(({ rawScore, summary, recentWeight, durableWeight }) => ({
+      broadness: summary.broadness,
+      contributor: summary.contributor,
+      durableWeight,
+      expertiseScore: maxScore > 0 ? rawScore / maxScore : 0,
+      lastCommitAgeDays: summary.lastCommitAgeDays,
+      recentCommitCount: summary.recentCommitCount,
+      recentWeight,
+      touchedCommitCount: summary.touchedCommitCount,
+      touchedFileCount: summary.touchedFileCount,
+    }))
+    .sort(
+      (left, right) =>
+        right.expertiseScore - left.expertiseScore ||
+        right.recentWeight - left.recentWeight ||
+        left.contributor.name.localeCompare(right.contributor.name) ||
+        left.contributor.key.localeCompare(right.contributor.key),
+    );
+}
+
+export function rankContributorFiles(
+  graph: ContributorNavigationGraph,
+  contributorKey: string,
+  limit = 5_000,
+): readonly RankedContributorFile[] {
+  const recentWeights = graph.contributorFileFastWeights.get(contributorKey) ?? new Map();
+  const durableWeights = graph.contributorFileSlowWeights.get(contributorKey) ?? new Map();
+  const lineageKeys = new Set([...recentWeights.keys(), ...durableWeights.keys()]);
+  const weightedFiles: {
+    readonly durableWeight: number;
+    readonly path: string;
+    readonly rawScore: number;
+    readonly recentWeight: number;
+  }[] = [];
+  const normalizedLimit = Math.max(0, Math.trunc(Number.isFinite(limit) ? limit : 5_000));
+  let maxScore = 0;
+
+  for (const lineageKey of lineageKeys) {
+    const currentPath = graph.currentPathByLineageKey.get(lineageKey);
+
+    if (!currentPath) {
+      continue;
+    }
+
+    const recentWeight = recentWeights.get(lineageKey) ?? 0;
+    const durableWeight = durableWeights.get(lineageKey) ?? 0;
+    const rawScore = 1.4 * recentWeight + durableWeight;
+
+    if (rawScore <= 0) {
+      continue;
+    }
+
+    maxScore = Math.max(maxScore, rawScore);
+    insertBoundedContributorFile(
+      weightedFiles,
+      {
+        path: currentPath,
+        recentWeight,
+        durableWeight,
+        rawScore,
+      },
+      normalizedLimit,
+    );
+  }
+
+  return weightedFiles
+    .map(({ path: filePath, recentWeight, durableWeight, rawScore }) => ({
+      durableWeight,
+      path: filePath,
+      recentWeight,
+      relevanceScore: maxScore > 0 ? rawScore / maxScore : 0,
+    }))
+    .sort(compareRankedContributorFiles);
+}
+
+function insertBoundedContributorFile(
+  ranked: {
+    readonly durableWeight: number;
+    readonly path: string;
+    readonly rawScore: number;
+    readonly recentWeight: number;
+  }[],
+  candidate: {
+    readonly durableWeight: number;
+    readonly path: string;
+    readonly rawScore: number;
+    readonly recentWeight: number;
+  },
+  limit: number,
+): void {
+  if (limit === 0) {
+    return;
+  }
+
+  let low = 0;
+  let high = ranked.length;
+
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const compared = compareRawContributorFiles(candidate, ranked[middle]);
+
+    if (compared < 0) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+
+  if (low >= limit) {
+    return;
+  }
+
+  ranked.splice(low, 0, candidate);
+
+  if (ranked.length > limit) {
+    ranked.pop();
+  }
+}
+
+function compareRawContributorFiles(
+  left: { readonly path: string; readonly rawScore: number; readonly recentWeight: number },
+  right: { readonly path: string; readonly rawScore: number; readonly recentWeight: number },
+): number {
+  return (
+    right.rawScore - left.rawScore ||
+    right.recentWeight - left.recentWeight ||
+    left.path.localeCompare(right.path)
+  );
+}
+
+function compareRankedContributorFiles(
+  left: RankedContributorFile,
+  right: RankedContributorFile,
+): number {
+  return (
+    right.relevanceScore - left.relevanceScore ||
+    right.recentWeight - left.recentWeight ||
+    left.path.localeCompare(right.path)
+  );
+}
+
 export function rankContributorRelationships(
   graph: ContributorRelationshipGraph,
   contributorKey: string,
@@ -640,61 +909,265 @@ export function rankContributorRelationships(
     .slice(0, relationshipLimit);
 }
 
+class ContributorAliasSets {
+  private readonly parents = new Map<string, string>();
+
+  constructor(rawKeys: Iterable<string>) {
+    for (const rawKey of rawKeys) {
+      this.parents.set(rawKey, rawKey);
+    }
+  }
+
+  find(rawKey: string): string {
+    let root = rawKey;
+
+    while (this.parents.get(root) !== root) {
+      root = this.parents.get(root) ?? root;
+    }
+
+    let current = rawKey;
+
+    while (current !== root) {
+      const parent = this.parents.get(current);
+
+      this.parents.set(current, root);
+
+      if (!parent || parent === current) {
+        break;
+      }
+
+      current = parent;
+    }
+
+    return root;
+  }
+
+  union(leftRawKey: string, rightRawKey: string): void {
+    const leftRoot = this.find(leftRawKey);
+    const rightRoot = this.find(rightRawKey);
+
+    if (leftRoot === rightRoot) {
+      return;
+    }
+
+    const [canonicalRoot, aliasRoot] =
+      leftRoot.localeCompare(rightRoot) <= 0 ? [leftRoot, rightRoot] : [rightRoot, leftRoot];
+
+    this.parents.set(aliasRoot, canonicalRoot);
+  }
+
+  collectGroups(): readonly ReadonlySet<string>[] {
+    const rawKeysByRoot = new Map<string, Set<string>>();
+
+    for (const rawKey of [...this.parents.keys()].sort()) {
+      const root = this.find(rawKey);
+      let rawKeys = rawKeysByRoot.get(root);
+
+      if (!rawKeys) {
+        rawKeys = new Set<string>();
+        rawKeysByRoot.set(root, rawKeys);
+      }
+
+      rawKeys.add(rawKey);
+    }
+
+    return [...rawKeysByRoot.values()];
+  }
+}
+
 function buildContributorAliasResolution(
   rawIdentitiesByKey: ReadonlyMap<string, ContributorIdentity>,
   rawTouchCountsByKey: ReadonlyMap<string, number>,
 ): ContributorAliasResolution {
-  const rawKeysByName = new Map<string, string[]>();
-  const rawKeysByEmail = new Map<string, string[]>();
+  const aliases = new ContributorAliasSets(rawIdentitiesByKey.keys());
+  const rawKeyByEmail = new Map<string, string>();
+  const rawKeyByGitHubAccountId = new Map<string, string>();
+  const validatedPlusAliases: ValidatedPlusContributorAlias[] = [];
+  const orderedContributors = [...rawIdentitiesByKey.values()].sort((left, right) =>
+    left.key.localeCompare(right.key),
+  );
 
-  for (const contributor of rawIdentitiesByKey.values()) {
-    const aliasableNameKey = getAliasableContributorNameKey(contributor);
-
-    if (aliasableNameKey) {
-      let rawKeys = rawKeysByName.get(aliasableNameKey);
-
-      if (!rawKeys) {
-        rawKeys = [];
-        rawKeysByName.set(aliasableNameKey, rawKeys);
-      }
-
-      rawKeys.push(contributor.key);
+  for (const contributor of orderedContributors) {
+    if (contributor.email) {
+      rawKeyByEmail.set(contributor.email, contributor.key);
     }
 
-    if (contributor.email) {
-      let rawKeys = rawKeysByEmail.get(contributor.email);
+    const githubIdentity = parseGitHubNoreplyIdentity(contributor.email);
+    const accountId = githubIdentity?.accountId;
 
-      if (!rawKeys) {
-        rawKeys = [];
-        rawKeysByEmail.set(contributor.email, rawKeys);
+    if (!accountId) {
+      continue;
+    }
+
+    const existingRawKey = rawKeyByGitHubAccountId.get(accountId);
+
+    if (existingRawKey) {
+      aliases.union(existingRawKey, contributor.key);
+    } else {
+      rawKeyByGitHubAccountId.set(accountId, contributor.key);
+    }
+  }
+
+  for (const contributor of orderedContributors) {
+    const plusAlias = validatePlusContributorAlias(contributor, rawIdentitiesByKey, rawKeyByEmail);
+
+    if (plusAlias) {
+      aliases.union(plusAlias.rawKey, plusAlias.baseRawKey);
+      validatedPlusAliases.push(plusAlias);
+    }
+  }
+
+  const exactNameAnchorRoots = new Map<string, Set<string>>();
+  const personStemAnchorRoots = new Map<string, Set<string>>();
+  const emuAnchorRoots = new Map<string, Set<string>>();
+
+  for (const contributor of orderedContributors) {
+    if (!isOrdinaryContributorAnchor(contributor)) {
+      continue;
+    }
+
+    const anchorRoot = aliases.find(contributor.key);
+    const exactName = getAliasableContributorNameKey(contributor);
+
+    if (exactName) {
+      addContributorAliasAnchor(exactNameAnchorRoots, exactName, anchorRoot);
+    }
+
+    const personStem = getVerifiedContributorPersonStem(contributor);
+
+    if (!personStem) {
+      continue;
+    }
+
+    addContributorAliasAnchor(personStemAnchorRoots, personStem, anchorRoot);
+
+    for (const shortcode of collectContributorOrganizationShortcodes(contributor)) {
+      addContributorAliasAnchor(
+        emuAnchorRoots,
+        createEmuContributorAliasKey(personStem, shortcode),
+        anchorRoot,
+      );
+    }
+  }
+
+  for (const plusAlias of validatedPlusAliases) {
+    addContributorAliasAnchor(
+      emuAnchorRoots,
+      createEmuContributorAliasKey(plusAlias.personStem, plusAlias.shortcode),
+      aliases.find(plusAlias.baseRawKey),
+    );
+  }
+
+  const anchorRootsByGeneratedRoot = new Map<string, Set<string>>();
+
+  for (const contributor of orderedContributors) {
+    const githubIdentity = parseGitHubNoreplyIdentity(contributor.email);
+
+    if (!githubIdentity || looksLikeBotContributor(contributor)) {
+      continue;
+    }
+
+    const candidateAnchorRoots = new Set<string>();
+    let hasStructuredCandidates = false;
+
+    if (githubIdentity.emuIdentity) {
+      addContributorAliasCandidates(
+        candidateAnchorRoots,
+        emuAnchorRoots.get(
+          createEmuContributorAliasKey(
+            githubIdentity.emuIdentity.personStem,
+            githubIdentity.emuIdentity.shortcode,
+          ),
+        ),
+      );
+      hasStructuredCandidates = candidateAnchorRoots.size > 0;
+    } else {
+      const usernameStem = normalizeProviderIdentity(githubIdentity.username);
+
+      if (hasMultipleIdentitySegments(usernameStem)) {
+        addContributorAliasCandidates(
+          candidateAnchorRoots,
+          personStemAnchorRoots.get(usernameStem),
+        );
+        hasStructuredCandidates = candidateAnchorRoots.size > 0;
       }
+    }
 
-      rawKeys.push(contributor.key);
+    const exactName = getAliasableContributorNameKey(contributor);
+
+    if (!hasStructuredCandidates && exactName) {
+      addContributorAliasCandidates(candidateAnchorRoots, exactNameAnchorRoots.get(exactName));
+    }
+
+    if (candidateAnchorRoots.size !== 1) {
+      continue;
+    }
+
+    const anchorRawKey = [...candidateAnchorRoots][0];
+
+    if (!anchorRawKey || aliases.find(contributor.key) === aliases.find(anchorRawKey)) {
+      continue;
+    }
+
+    const generatedRoot = aliases.find(contributor.key);
+    let anchorRoots = anchorRootsByGeneratedRoot.get(generatedRoot);
+
+    if (!anchorRoots) {
+      anchorRoots = new Set<string>();
+      anchorRootsByGeneratedRoot.set(generatedRoot, anchorRoots);
+    }
+
+    anchorRoots.add(anchorRawKey);
+  }
+
+  const generatedRootsByAnchorRoot = new Map<string, Set<string>>();
+
+  for (const [generatedRoot, anchorRoots] of anchorRootsByGeneratedRoot) {
+    // A provider account whose historical signatures point at two ordinary identities
+    // is ambiguous and must not become a transitive bridge between them.
+    if (anchorRoots.size !== 1) {
+      continue;
+    }
+
+    const anchorRoot = [...anchorRoots][0];
+
+    if (!anchorRoot) {
+      continue;
+    }
+
+    let generatedRoots = generatedRootsByAnchorRoot.get(anchorRoot);
+
+    if (!generatedRoots) {
+      generatedRoots = new Set<string>();
+      generatedRootsByAnchorRoot.set(anchorRoot, generatedRoots);
+    }
+
+    generatedRoots.add(generatedRoot);
+  }
+
+  for (const [anchorRoot, generatedRoots] of generatedRootsByAnchorRoot) {
+    // Likewise, two distinct provider accounts cannot both claim one ordinary anchor.
+    if (generatedRoots.size !== 1) {
+      continue;
+    }
+
+    const generatedRoot = [...generatedRoots][0];
+
+    if (generatedRoot) {
+      aliases.union(anchorRoot, generatedRoot);
     }
   }
 
   const canonicalByRawKey = new Map<string, ContributorIdentity>();
   const rawKeysByRawKey = new Map<string, ReadonlySet<string>>();
-  const visitedRawKeys = new Set<string>();
 
-  for (const contributor of rawIdentitiesByKey.values()) {
-    if (visitedRawKeys.has(contributor.key)) {
-      continue;
-    }
-
-    const groupRawKeys = collectContributorAliasGroupKeys(
-      contributor.key,
-      rawIdentitiesByKey,
-      rawKeysByName,
-      rawKeysByEmail,
-    );
+  for (const groupRawKeys of aliases.collectGroups()) {
     const canonicalContributor = createContributorIdentity(
       pickCanonicalContributorName(rawIdentitiesByKey, rawTouchCountsByKey, groupRawKeys),
       pickCanonicalContributorEmail(rawIdentitiesByKey, rawTouchCountsByKey, groupRawKeys),
     );
 
     for (const rawKey of groupRawKeys) {
-      visitedRawKeys.add(rawKey);
       canonicalByRawKey.set(rawKey, canonicalContributor);
       rawKeysByRawKey.set(rawKey, groupRawKeys);
     }
@@ -735,52 +1208,6 @@ function canonicalizeContributor(
   return selfContributor && selfContributorRawKeys.has(contributor.key)
     ? selfContributor
     : (aliasResolution.canonicalByRawKey.get(contributor.key) ?? contributor);
-}
-
-function collectContributorAliasGroupKeys(
-  initialRawKey: string,
-  rawIdentitiesByKey: ReadonlyMap<string, ContributorIdentity>,
-  rawKeysByName: ReadonlyMap<string, readonly string[]>,
-  rawKeysByEmail: ReadonlyMap<string, readonly string[]>,
-): ReadonlySet<string> {
-  const queue = [initialRawKey];
-  const rawKeys = new Set<string>();
-
-  while (queue.length > 0) {
-    const rawKey = queue.pop();
-
-    if (!rawKey || rawKeys.has(rawKey)) {
-      continue;
-    }
-
-    rawKeys.add(rawKey);
-
-    const contributor = rawIdentitiesByKey.get(rawKey);
-
-    if (!contributor) {
-      continue;
-    }
-
-    const aliasableNameKey = getAliasableContributorNameKey(contributor);
-
-    if (aliasableNameKey) {
-      for (const linkedRawKey of rawKeysByName.get(aliasableNameKey) ?? []) {
-        if (!rawKeys.has(linkedRawKey)) {
-          queue.push(linkedRawKey);
-        }
-      }
-    }
-
-    if (contributor.email) {
-      for (const linkedRawKey of rawKeysByEmail.get(contributor.email) ?? []) {
-        if (!rawKeys.has(linkedRawKey)) {
-          queue.push(linkedRawKey);
-        }
-      }
-    }
-  }
-
-  return rawKeys;
 }
 
 function collectPackageRootsForGraph(
@@ -1345,6 +1772,215 @@ function looksLikeBotContributor(contributor: ContributorIdentity): boolean {
   );
 }
 
+function addContributorAliasAnchor(
+  anchors: Map<string, Set<string>>,
+  aliasKey: string,
+  anchorRawKey: string,
+): void {
+  let anchorRawKeys = anchors.get(aliasKey);
+
+  if (!anchorRawKeys) {
+    anchorRawKeys = new Set<string>();
+    anchors.set(aliasKey, anchorRawKeys);
+  }
+
+  // Alias attachment only needs to distinguish a unique anchor from an ambiguous
+  // one. Capping buckets avoids quadratic work for common names in large histories.
+  if (anchorRawKeys.size < 2) {
+    anchorRawKeys.add(anchorRawKey);
+  }
+}
+
+function addContributorAliasCandidates(
+  candidates: Set<string>,
+  anchorRawKeys?: ReadonlySet<string>,
+): void {
+  for (const anchorRawKey of anchorRawKeys ?? []) {
+    candidates.add(anchorRawKey);
+  }
+}
+
+function collectContributorOrganizationShortcodes(
+  contributor: ContributorIdentity,
+): readonly string[] {
+  const emailParts = parseContributorEmail(contributor.email);
+
+  if (!emailParts || isNoreplyEmail(contributor.email ?? "")) {
+    return [];
+  }
+
+  const organizationLabel = getOrganizationEmailDomainLabel(emailParts.domain);
+
+  return organizationLabel ? [organizationLabel] : [];
+}
+
+function createEmuContributorAliasKey(personStem: string, shortcode: string): string {
+  return `${shortcode}\u001f${personStem}`;
+}
+
+function getOrganizationEmailDomainLabel(domain: string): string | undefined {
+  if (PUBLIC_EMAIL_DOMAINS.has(domain)) {
+    return undefined;
+  }
+
+  const labels = domain.split(".").filter(Boolean);
+
+  if (labels.length < 2) {
+    return undefined;
+  }
+
+  let organizationIndex = labels.length - 2;
+  const topLevelDomain = labels.at(-1) ?? "";
+
+  if (
+    topLevelDomain.length === 2 &&
+    organizationIndex > 0 &&
+    MULTI_PART_DOMAIN_LABELS.has(labels[organizationIndex] ?? "")
+  ) {
+    organizationIndex -= 1;
+  }
+
+  const organizationLabel = labels[organizationIndex];
+
+  return organizationLabel && EMU_SHORTCODE_PATTERN.test(organizationLabel)
+    ? organizationLabel
+    : undefined;
+}
+
+function getVerifiedContributorPersonStem(contributor: ContributorIdentity): string | undefined {
+  const emailParts = parseContributorEmail(contributor.email);
+
+  if (!emailParts || isNoreplyEmail(contributor.email ?? "")) {
+    return undefined;
+  }
+
+  const emailLocalPart = emailParts.localPart.split("+", 1)[0] ?? "";
+  const emailStem = normalizeProviderIdentity(emailLocalPart);
+  const nameStem = normalizeProviderIdentity(contributor.name);
+
+  return emailStem && emailStem === nameStem ? emailStem : undefined;
+}
+
+function hasMultipleIdentitySegments(value: string): boolean {
+  return value.split("-").filter(Boolean).length >= 2;
+}
+
+function isOrdinaryContributorAnchor(contributor: ContributorIdentity): boolean {
+  return (
+    Boolean(contributor.email) &&
+    !isNoreplyEmail(contributor.email ?? "") &&
+    !looksLikeBotContributor(contributor)
+  );
+}
+
+function normalizeProviderIdentity(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function parseContributorEmail(email?: string): ContributorEmailParts | undefined {
+  const normalizedEmail = normalizeContributorEmail(email);
+  const separatorIndex = normalizedEmail?.lastIndexOf("@") ?? -1;
+
+  if (!normalizedEmail || separatorIndex <= 0 || separatorIndex >= normalizedEmail.length - 1) {
+    return undefined;
+  }
+
+  return {
+    domain: normalizedEmail.slice(separatorIndex + 1),
+    localPart: normalizedEmail.slice(0, separatorIndex),
+  };
+}
+
+function parseGitHubNoreplyIdentity(email?: string): GitHubNoreplyIdentity | undefined {
+  const emailParts = parseContributorEmail(email);
+
+  if (!emailParts || emailParts.domain !== GITHUB_NOREPLY_DOMAIN) {
+    return undefined;
+  }
+
+  const plusIndex = emailParts.localPart.indexOf("+");
+  const accountIdCandidate = plusIndex > 0 ? emailParts.localPart.slice(0, plusIndex) : undefined;
+  const accountId =
+    accountIdCandidate && GITHUB_NUMERIC_ACCOUNT_PATTERN.test(accountIdCandidate)
+      ? accountIdCandidate
+      : undefined;
+  const username = (
+    accountId ? emailParts.localPart.slice(plusIndex + 1) : emailParts.localPart
+  ).toLowerCase();
+
+  if (!username) {
+    return undefined;
+  }
+
+  const emuMatch = GITHUB_EMU_USERNAME_PATTERN.exec(username);
+  const personStem = emuMatch ? normalizeProviderIdentity(emuMatch[1] ?? "") : "";
+  const shortcode = emuMatch?.[2];
+
+  return {
+    accountId,
+    emuIdentity: shortcode && personStem ? { personStem, shortcode } : undefined,
+    username,
+  };
+}
+
+function validatePlusContributorAlias(
+  contributor: ContributorIdentity,
+  rawIdentitiesByKey: ReadonlyMap<string, ContributorIdentity>,
+  rawKeyByEmail: ReadonlyMap<string, string>,
+): ValidatedPlusContributorAlias | undefined {
+  const emailParts = parseContributorEmail(contributor.email);
+
+  if (!emailParts || isNoreplyEmail(contributor.email ?? "")) {
+    return undefined;
+  }
+
+  const plusIndex = emailParts.localPart.indexOf("+");
+
+  if (plusIndex <= 0) {
+    return undefined;
+  }
+
+  const baseLocalPart = emailParts.localPart.slice(0, plusIndex);
+  const shortcode = emailParts.localPart.slice(plusIndex + 1);
+  const baseEmail = `${baseLocalPart}@${emailParts.domain}`;
+  const baseRawKey = rawKeyByEmail.get(baseEmail);
+
+  if (
+    !baseRawKey ||
+    baseRawKey === contributor.key ||
+    !EMU_SHORTCODE_PATTERN.test(shortcode) ||
+    getOrganizationEmailDomainLabel(emailParts.domain) !== shortcode
+  ) {
+    return undefined;
+  }
+
+  const baseContributor = rawIdentitiesByKey.get(baseRawKey);
+  const personStem = baseContributor
+    ? getVerifiedContributorPersonStem(baseContributor)
+    : undefined;
+
+  if (!baseContributor || !personStem || looksLikeBotContributor(baseContributor)) {
+    return undefined;
+  }
+
+  const aliasNameStem = normalizeProviderIdentity(contributor.name);
+
+  if (aliasNameStem !== personStem && aliasNameStem !== `${personStem}-${shortcode}`) {
+    return undefined;
+  }
+
+  return {
+    baseRawKey,
+    personStem,
+    rawKey: contributor.key,
+    shortcode,
+  };
+}
+
 function normalizeContributorEmail(value?: string): string | undefined {
   const normalizedEmail = value?.trim().toLowerCase();
 
@@ -1421,34 +2057,21 @@ function normalizeTouchedFiles(
   };
 }
 
-function pickFirstContributorEmail(
-  rawIdentitiesByKey: ReadonlyMap<string, ContributorIdentity>,
-  contributorKeys: ReadonlySet<string>,
-): string | undefined {
-  for (const contributorKey of contributorKeys) {
-    const contributor = rawIdentitiesByKey.get(contributorKey);
+function pickCanonicalRawIdentity(
+  variants: readonly RawContributorIdentityVariant[],
+): ContributorIdentity {
+  const preferredVariant = [...variants].sort(
+    (left, right) =>
+      getContributorEmailPreferenceScore(right.contributor.email) -
+        getContributorEmailPreferenceScore(left.contributor.email) ||
+      getContributorNamePreferenceScore(right.contributor.name) -
+        getContributorNamePreferenceScore(left.contributor.name) ||
+      right.touchCount - left.touchCount ||
+      (left.contributor.email ?? "").localeCompare(right.contributor.email ?? "") ||
+      left.contributor.name.localeCompare(right.contributor.name),
+  )[0];
 
-    if (contributor?.email) {
-      return contributor.email;
-    }
-  }
-
-  return undefined;
-}
-
-function pickFirstContributorName(
-  rawIdentitiesByKey: ReadonlyMap<string, ContributorIdentity>,
-  contributorKeys: ReadonlySet<string>,
-): string {
-  for (const contributorKey of contributorKeys) {
-    const contributor = rawIdentitiesByKey.get(contributorKey);
-
-    if (contributor?.name) {
-      return contributor.name;
-    }
-  }
-
-  return "Unknown Contributor";
+  return preferredVariant?.contributor ?? createContributorIdentity("Unknown Contributor");
 }
 
 function pickCanonicalContributorEmail(
@@ -1456,7 +2079,13 @@ function pickCanonicalContributorEmail(
   rawTouchCountsByKey: ReadonlyMap<string, number>,
   contributorKeys: ReadonlySet<string>,
 ): string | undefined {
-  const emailScores = new Map<string, number>();
+  const emailScores = new Map<
+    string,
+    {
+      readonly preference: number;
+      readonly touchCount: number;
+    }
+  >();
 
   for (const contributorKey of contributorKeys) {
     const contributor = rawIdentitiesByKey.get(contributorKey);
@@ -1466,18 +2095,19 @@ function pickCanonicalContributorEmail(
       continue;
     }
 
-    emailScores.set(
-      email,
-      (emailScores.get(email) ?? 0) +
-        getContributorEmailPreferenceScore(email) +
-        (rawTouchCountsByKey.get(contributorKey) ?? 0),
-    );
+    emailScores.set(email, {
+      preference: getContributorEmailPreferenceScore(email),
+      touchCount:
+        (emailScores.get(email)?.touchCount ?? 0) + (rawTouchCountsByKey.get(contributorKey) ?? 0),
+    });
   }
 
   return [...emailScores.entries()]
     .sort(
       ([leftEmail, leftScore], [rightEmail, rightScore]) =>
-        rightScore - leftScore || leftEmail.localeCompare(rightEmail),
+        rightScore.preference - leftScore.preference ||
+        rightScore.touchCount - leftScore.touchCount ||
+        leftEmail.localeCompare(rightEmail),
     )
     .at(0)?.[0];
 }
@@ -1487,7 +2117,13 @@ function pickCanonicalContributorName(
   rawTouchCountsByKey: ReadonlyMap<string, number>,
   contributorKeys: ReadonlySet<string>,
 ): string {
-  const nameScores = new Map<string, number>();
+  const nameScores = new Map<
+    string,
+    {
+      readonly preference: number;
+      readonly touchCount: number;
+    }
+  >();
 
   for (const contributorKey of contributorKeys) {
     const contributor = rawIdentitiesByKey.get(contributorKey);
@@ -1496,19 +2132,21 @@ function pickCanonicalContributorName(
       continue;
     }
 
-    nameScores.set(
-      contributor.name,
-      (nameScores.get(contributor.name) ?? 0) +
-        getContributorNamePreferenceScore(contributor.name) +
+    nameScores.set(contributor.name, {
+      preference: getContributorNamePreferenceScore(contributor.name),
+      touchCount:
+        (nameScores.get(contributor.name)?.touchCount ?? 0) +
         (rawTouchCountsByKey.get(contributorKey) ?? 0),
-    );
+    });
   }
 
   return (
     [...nameScores.entries()]
       .sort(
         ([leftName, leftScore], [rightName, rightScore]) =>
-          rightScore - leftScore || leftName.localeCompare(rightName),
+          rightScore.preference - leftScore.preference ||
+          rightScore.touchCount - leftScore.touchCount ||
+          leftName.localeCompare(rightName),
       )
       .at(0)?.[0] ?? "Unknown Contributor"
   );
@@ -1524,28 +2162,26 @@ function getAliasableContributorNameKey(contributor: ContributorIdentity): strin
   return normalizedName;
 }
 
-function getContributorEmailPreferenceScore(email: string): number {
-  let score = 10;
-
-  if (!isNoreplyEmail(email)) {
-    score += 100;
+function getContributorEmailPreferenceScore(email?: string): number {
+  if (!email || isNoreplyEmail(email)) {
+    return 0;
   }
 
-  return score;
+  return parseContributorEmail(email)?.localPart.includes("+") ? 1 : 2;
 }
 
 function getContributorNamePreferenceScore(name: string): number {
-  let score = 10;
-
-  if (!looksLikeEmailValue(name)) {
-    score += 100;
+  if (looksLikeEmailValue(name) || normalizeContributorNameKey(name) === "unknown contributor") {
+    return 0;
   }
 
-  if (normalizeContributorNameKey(name) !== "unknown contributor") {
-    score += 10;
+  let score = 1;
+
+  if (!name.includes("_")) {
+    score += 1;
   }
 
-  return score;
+  return /\s/.test(name) ? score + 2 : score;
 }
 
 function isNoreplyEmail(email: string): boolean {
@@ -1570,19 +2206,43 @@ function resolveSelfContributor(
     };
   }
 
-  const matchingRawKeys = new Set<string>();
+  const emailMatches: ContributorIdentity[] = [];
+  const nameMatches: ContributorIdentity[] = [];
 
   for (const contributor of rawIdentitiesByKey.values()) {
-    const matchesEmail = normalizedEmail && contributor.email === normalizedEmail;
-    const matchesName =
-      normalizedName && normalizeContributorNameKey(contributor.name) === normalizedName;
+    if (normalizedEmail && contributor.email === normalizedEmail) {
+      emailMatches.push(contributor);
+    }
 
-    if (matchesEmail || matchesName) {
-      for (const rawKey of aliasResolution.rawKeysByRawKey.get(contributor.key) ?? [
-        contributor.key,
-      ]) {
-        matchingRawKeys.add(rawKey);
-      }
+    if (normalizedName && normalizeContributorNameKey(contributor.name) === normalizedName) {
+      nameMatches.push(contributor);
+    }
+  }
+
+  const matchedContributors = emailMatches.length > 0 ? emailMatches : nameMatches;
+
+  if (emailMatches.length === 0 && matchedContributors.length > 1) {
+    const canonicalKeys = new Set(
+      matchedContributors.map(
+        (contributor) =>
+          aliasResolution.canonicalByRawKey.get(contributor.key)?.key ?? contributor.key,
+      ),
+    );
+
+    if (canonicalKeys.size > 1) {
+      return {
+        rawKeys: new Set<string>(),
+      };
+    }
+  }
+
+  const matchingRawKeys = new Set<string>();
+
+  for (const contributor of matchedContributors) {
+    for (const rawKey of aliasResolution.rawKeysByRawKey.get(contributor.key) ?? [
+      contributor.key,
+    ]) {
+      matchingRawKeys.add(rawKey);
     }
   }
 
@@ -1592,11 +2252,24 @@ function resolveSelfContributor(
     };
   }
 
+  const canonicalContributors = new Map<string, ContributorIdentity>();
+
+  for (const rawKey of matchingRawKeys) {
+    const canonicalContributor =
+      aliasResolution.canonicalByRawKey.get(rawKey) ?? rawIdentitiesByKey.get(rawKey);
+
+    if (canonicalContributor) {
+      canonicalContributors.set(canonicalContributor.key, canonicalContributor);
+    }
+  }
+
+  const canonicalContributor =
+    canonicalContributors.size === 1 ? canonicalContributors.values().next().value : undefined;
+
   return {
-    contributor: createContributorIdentity(
-      selector?.name ?? pickFirstContributorName(rawIdentitiesByKey, matchingRawKeys),
-      selector?.email ?? pickFirstContributorEmail(rawIdentitiesByKey, matchingRawKeys),
-    ),
+    contributor:
+      canonicalContributor ??
+      createContributorIdentity(selector?.name ?? "Unknown Contributor", selector?.email),
     rawKeys: matchingRawKeys,
   };
 }

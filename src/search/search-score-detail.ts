@@ -3,20 +3,40 @@ import type { SearchScoreBreakdown, TokenMatchKind } from "./search-ranking";
 const MAX_MATCH_DETAILS = 2;
 const MAX_CONTEXT_DETAILS = 3;
 
-export function formatDebugScoreDetail(total: number, breakdown: SearchScoreBreakdown): string {
+interface DebugScoreDetailOptions {
+  readonly full?: boolean;
+}
+
+export function formatDebugScoreDetail(
+  total: number,
+  breakdown: SearchScoreBreakdown,
+  options: DebugScoreDetailOptions = {},
+): string {
   const segments = [
     `score ${formatRounded(total)}`,
-    `lex ${formatRounded(breakdown.lexical.total)}${formatLexicalDetails(breakdown)}`,
+    `lex ${formatRounded(breakdown.lexical.total)}${formatLexicalDetails(
+      breakdown,
+      options.full ? Number.POSITIVE_INFINITY : MAX_MATCH_DETAILS,
+    )}`,
   ];
 
   if (breakdown.context.total !== 0 || breakdown.context.contributions.length > 0) {
-    segments.push(`ctx ${formatSigned(breakdown.context.total)}${formatContextDetails(breakdown)}`);
+    segments.push(
+      `ctx ${formatSigned(breakdown.context.total)}${formatContextDetails(
+        breakdown,
+        options.full ? Number.POSITIVE_INFINITY : MAX_CONTEXT_DETAILS,
+      )}`,
+    );
   }
 
   if (breakdown.gitPrior.total !== 0 || breakdown.gitPrior.rawPrior > 0) {
     segments.push(
       `git ${formatSigned(breakdown.gitPrior.total)} [prior ${formatRounded(
         breakdown.gitPrior.rawPrior,
+      )}, contributor ${formatRounded(
+        breakdown.gitPrior.contributorPrior,
+      )}, session ${formatRounded(
+        breakdown.gitPrior.sessionPrior,
       )}, amb ${breakdown.gitPrior.ambiguity.toFixed(2)}]`,
     );
   }
@@ -24,12 +44,12 @@ export function formatDebugScoreDetail(total: number, breakdown: SearchScoreBrea
   return segments.join(" | ");
 }
 
-function formatLexicalDetails(breakdown: SearchScoreBreakdown): string {
+function formatLexicalDetails(breakdown: SearchScoreBreakdown, maximumDetails: number): string {
   const details = breakdown.lexical.tokenMatches
-    .slice(0, MAX_MATCH_DETAILS)
+    .slice(0, maximumDetails)
     .map((match) => `${match.token} ${formatTokenMatchKind(match.kind)}`);
 
-  const remainingMatches = breakdown.lexical.tokenMatches.length - MAX_MATCH_DETAILS;
+  const remainingMatches = breakdown.lexical.tokenMatches.length - maximumDetails;
 
   if (remainingMatches > 0) {
     details.push(`+${remainingMatches} more matches`);
@@ -46,12 +66,12 @@ function formatLexicalDetails(breakdown: SearchScoreBreakdown): string {
   return details.length > 0 ? ` [${details.join(", ")}]` : "";
 }
 
-function formatContextDetails(breakdown: SearchScoreBreakdown): string {
+function formatContextDetails(breakdown: SearchScoreBreakdown, maximumDetails: number): string {
   const details = breakdown.context.contributions
-    .slice(0, MAX_CONTEXT_DETAILS)
+    .slice(0, maximumDetails)
     .map((contribution) => `${contribution.label} ${formatSigned(contribution.score)}`);
 
-  const remainingContributions = breakdown.context.contributions.length - MAX_CONTEXT_DETAILS;
+  const remainingContributions = breakdown.context.contributions.length - maximumDetails;
 
   if (remainingContributions > 0) {
     details.push(`+${remainingContributions} more`);
@@ -64,6 +84,12 @@ function formatTokenMatchKind(kind: TokenMatchKind): string {
   switch (kind) {
     case "basenameExact":
       return "base exact";
+    case "basenameStemExact":
+      return "base stem";
+    case "basenameModuleStemExact":
+      return "base module stem";
+    case "basenameAcronym":
+      return "base acronym";
     case "basenamePrefix":
       return "base prefix";
     case "basenameBoundary":

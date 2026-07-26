@@ -15,6 +15,9 @@
         "assets": [
           {
             "path": "*.vsix"
+          },
+          {
+            "path": "dist/release/*.tar.gz"
           }
         ]
       }

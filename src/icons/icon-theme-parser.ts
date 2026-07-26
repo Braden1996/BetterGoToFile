@@ -1,4 +1,4 @@
-import type { IconThemeData, IconThemeOverride } from "./types";
+import type { IconDefinition, IconThemeData, IconThemeOverride } from "./types";
 
 export function parseIconTheme(themeFileContent: Uint8Array): IconThemeData | undefined {
   const rawTheme = JSON.parse(Buffer.from(themeFileContent).toString("utf8")) as unknown;
@@ -6,14 +6,14 @@ export function parseIconTheme(themeFileContent: Uint8Array): IconThemeData | un
   return isRecord(rawTheme) ? (rawTheme as IconThemeData) : undefined;
 }
 
-export function readIconDefinitionPaths(
+export function readIconDefinitions(
   iconDefinitions: IconThemeData["iconDefinitions"],
-): ReadonlyMap<string, string> {
+): ReadonlyMap<string, IconDefinition> {
   if (!isRecord(iconDefinitions)) {
     return new Map();
   }
 
-  const normalizedDefinitions = new Map<string, string>();
+  const normalizedDefinitions = new Map<string, IconDefinition>();
 
   for (const [iconId, iconDefinition] of Object.entries(iconDefinitions)) {
     if (!isRecord(iconDefinition)) {
@@ -21,9 +21,16 @@ export function readIconDefinitionPaths(
     }
 
     const iconPath = normalizeOptionalString(iconDefinition["iconPath"]);
+    const fontCharacter = normalizeFontCharacter(iconDefinition["fontCharacter"]);
 
-    if (iconPath) {
-      normalizedDefinitions.set(iconId, iconPath);
+    if (iconPath || fontCharacter) {
+      normalizedDefinitions.set(iconId, {
+        iconPath,
+        fontCharacter,
+        fontColor: normalizeOptionalString(iconDefinition["fontColor"]),
+        fontSize: normalizeOptionalString(iconDefinition["fontSize"]),
+        fontId: normalizeOptionalString(iconDefinition["fontId"]),
+      });
     }
   }
 
@@ -106,6 +113,36 @@ export function findFileIconOverride(overrides: readonly IconThemeOverride[]): s
 
 export function normalizeOptionalString(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
+}
+
+function normalizeFontCharacter(value: unknown): string | undefined {
+  const character = normalizeOptionalString(value);
+
+  if (!character) {
+    return undefined;
+  }
+
+  const cssEscape = /^\\([\da-f]{1,6})\s?$/i.exec(character);
+
+  if (!cssEscape?.[1]) {
+    const characters = Array.from(character);
+
+    if (characters.length !== 1) {
+      return undefined;
+    }
+
+    const codePoint = characters[0]?.codePointAt(0);
+
+    return codePoint !== undefined && isUnicodeScalar(codePoint) ? characters[0] : undefined;
+  }
+
+  const codePoint = Number.parseInt(cssEscape[1], 16);
+
+  return isUnicodeScalar(codePoint) ? String.fromCodePoint(codePoint) : undefined;
+}
+
+function isUnicodeScalar(codePoint: number): boolean {
+  return codePoint > 0 && codePoint <= 0x10ffff && (codePoint < 0xd800 || codePoint > 0xdfff);
 }
 
 export function isDefined<T>(value: T | undefined): value is T {
