@@ -39,6 +39,17 @@ describe("better go to file status bar formatting", () => {
     ).toBe("$(database) BGF 12.3k");
   });
 
+  test("surfaces a degraded index after a refresh failure", () => {
+    const status = createStatusPresentation({
+      index: { lastRefreshError: "Git temporarily unavailable" },
+    });
+
+    expect(formatBetterGoToFileStatusText(status)).toBe("$(warning) BGF 12.3k");
+    expect(formatBetterGoToFileStatusTooltip(status)).toContain(
+      "Index refresh failed: Git temporarily unavailable",
+    );
+  });
+
   test("puts richer runtime details in the hover tooltip", () => {
     const tooltip = formatBetterGoToFileStatusTooltip(
       createStatusPresentation({

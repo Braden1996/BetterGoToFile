@@ -9,8 +9,17 @@ export function shouldReusePersistedGitState(
   cachedValidation: GitStateValidation | undefined,
   currentValidation: GitStateValidation,
 ): boolean {
+  if (
+    !cachedValidation?.headCommit ||
+    !cachedValidation.indexStamp ||
+    !currentValidation.headCommit ||
+    !currentValidation.indexStamp
+  ) {
+    return false;
+  }
+
   return (
-    cachedValidation?.headCommit === currentValidation.headCommit &&
-    cachedValidation?.indexStamp === currentValidation.indexStamp
+    cachedValidation.headCommit === currentValidation.headCommit &&
+    cachedValidation.indexStamp === currentValidation.indexStamp
   );
 }

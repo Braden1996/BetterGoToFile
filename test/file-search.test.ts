@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_BETTER_GO_TO_FILE_CONFIG } from "../src/config/schema";
+import type { FileEntry } from "../src/workspace";
 import { searchFileItems } from "../src/search/file-search";
 
 describe("searchFileItems icons", () => {
-  test("uses resourceUri when no custom icon is resolved", () => {
+  test("uses the active file icon theme when no custom icon is resolved", () => {
     const entry = createEntry("src/button.ts");
     const result = searchFileItems(
       [entry],
@@ -37,7 +38,7 @@ describe("searchFileItems icons", () => {
   });
 });
 
-function createEntry(relativePath: string) {
+function createEntry(relativePath: string): FileEntry {
   const basename = relativePath.split("/").at(-1) ?? relativePath;
   const directory = relativePath.includes("/")
     ? relativePath.slice(0, relativePath.lastIndexOf("/"))
@@ -55,5 +56,5 @@ function createEntry(relativePath: string) {
     directory,
     searchBasename: basename.toLowerCase(),
     searchPath: relativePath.toLowerCase(),
-  } as Parameters<typeof searchFileItems>[0][number];
+  } as FileEntry;
 }

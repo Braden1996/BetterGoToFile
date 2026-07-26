@@ -128,6 +128,9 @@ describe("scoring debug contributor priors", () => {
 });
 
 async function initializeRepository(repoPath: string): Promise<void> {
+  const commitDate = (daysAgo: number): string =>
+    new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000).toISOString();
+
   await runGit(repoPath, ["init"]);
   await runGit(repoPath, ["config", "user.name", "Braden"]);
   await runGit(repoPath, ["config", "user.email", "braden@example.com"]);
@@ -139,13 +142,7 @@ async function initializeRepository(repoPath: string): Promise<void> {
     "packages/omega/src/controls/current.ts",
     "export const current = 'current';\n",
   );
-  await commitAll(
-    repoPath,
-    "Init",
-    "init@example.com",
-    "initial structure",
-    "2026-03-01T09:00:00Z",
-  );
+  await commitAll(repoPath, "Init", "init@example.com", "initial structure", commitDate(4));
 
   await writeRepoFile(
     repoPath,
@@ -157,7 +154,7 @@ async function initializeRepository(repoPath: string): Promise<void> {
     "Braden",
     "braden@example.com",
     "work in omega controls",
-    "2026-03-02T09:00:00Z",
+    commitDate(3),
   );
 
   await writeRepoFile(
@@ -165,14 +162,14 @@ async function initializeRepository(repoPath: string): Promise<void> {
     "packages/omega/src/controls/button.ts",
     "export const omegaButton = 'omega';\n",
   );
-  await commitAll(repoPath, "Alex", "alex@example.com", "add omega button", "2026-03-03T09:00:00Z");
+  await commitAll(repoPath, "Alex", "alex@example.com", "add omega button", commitDate(2));
 
   await writeRepoFile(
     repoPath,
     "packages/alpha/src/controls/button.ts",
     "export const alphaButton = 'alpha';\n",
   );
-  await commitAll(repoPath, "Pat", "pat@example.com", "add alpha button", "2026-03-04T09:00:00Z");
+  await commitAll(repoPath, "Pat", "pat@example.com", "add alpha button", commitDate(1));
 }
 
 async function writeRepoFile(

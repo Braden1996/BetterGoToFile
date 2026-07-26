@@ -1,14 +1,10 @@
 import type * as vscode from "vscode";
 import { DEFAULT_BETTER_GO_TO_FILE_CONFIG, type BetterGoToFileConfig } from "../config/schema";
+import { SearchEngine } from "../core/search-engine";
 import type { FileEntry, GitTrackingState } from "../workspace";
 import { buildFilePickPresentation } from "./file-pick-description";
-import { shouldIncludeGitignoredFile } from "./gitignored-visibility";
 import { formatDebugScoreDetail } from "./search-score-detail";
-import {
-  collectRankedSearchCandidates,
-  scoreSearchCandidates,
-  type SearchContext,
-} from "./search-ranking";
+import type { SearchContext } from "./search-ranking";
 
 export interface FilePickItem extends vscode.QuickPickItem {
   readonly entry?: FileEntry;
@@ -19,6 +15,10 @@ export type FileSearchRankingContext = SearchContext<FileEntry>;
 
 interface FilePickOptions {
   readonly debugScoring?: boolean;
+  readonly fallbackFileIcon?: vscode.IconPath;
+  readonly fullDebugScoring?: boolean;
+  readonly revision?: number;
+  readonly searchEngine?: SearchEngine<FileEntry>;
 }
 
 interface FileSearchResult {
@@ -38,65 +38,23 @@ export function searchFileItems(
   > = DEFAULT_BETTER_GO_TO_FILE_CONFIG,
   options: FilePickOptions = {},
 ): FileSearchResult {
-  const gitTrackingStateByPath = new Map<string, GitTrackingState>();
-  const getGitTrackingState = (entry: FileEntry): GitTrackingState => {
-    const cachedState = gitTrackingStateByPath.get(entry.identityPath);
-
-    if (cachedState !== undefined) {
-      return cachedState;
-    }
-
-    const gitTrackingState = rankingContext.getGitTrackingState?.(entry) ?? "unknown";
-
-    gitTrackingStateByPath.set(entry.identityPath, gitTrackingState);
-    return gitTrackingState;
-  };
-  const visibleEntries: FileEntry[] = [];
-
-  for (const entry of entries) {
-    if (shouldIncludeFileEntry(entry, query, getGitTrackingState, config)) {
-      visibleEntries.push(entry);
-    }
-  }
-
-  const searchContext = {
-    ...rankingContext,
-    getGitTrackingState,
-  };
-  const rankedSearch = collectRankedSearchCandidates(
-    visibleEntries,
-    query,
-    searchContext,
-    config.picker.maxVisibleResults,
-    config.ranking,
-  );
   const showDetailedScores = options.debugScoring || config.picker.showScores;
+  const searchEngine = options.searchEngine ?? new SearchEngine<FileEntry>(entries);
 
-  if (!showDetailedScores) {
-    return {
-      matchedEntries: rankedSearch.matchedCandidates,
-      items: createQuickPickItems(
-        rankedSearch.rankedCandidates,
-        query,
-        getGitTrackingState,
-        resolveFileIcon,
-        resolveGitignoredIcon,
-        config,
-      ),
-    };
-  }
-
-  const rankedEntries = scoreSearchCandidates(
-    visibleEntries,
+  searchEngine.replaceFiles(entries);
+  const searchResult = searchEngine.search({
+    config,
+    context: rankingContext,
+    includeScores: showDetailedScores,
     query,
-    searchContext,
-    config.picker.maxVisibleResults,
-    config.ranking,
-  );
+    revision: options.revision ?? 0,
+  });
+  const getGitTrackingState = (entry: FileEntry): GitTrackingState =>
+    searchResult.gitTrackingStates.get(entry.identityPath) ?? "unknown";
 
-  if (!rankedEntries.length) {
+  if (!searchResult.rankedFiles.length) {
     return {
-      matchedEntries: rankedSearch.matchedCandidates,
+      matchedEntries: searchResult.matchedFiles,
       items: [
         {
           label: "No matching files",
@@ -106,9 +64,24 @@ export function searchFileItems(
     };
   }
 
+  if (!showDetailedScores) {
+    return {
+      matchedEntries: searchResult.matchedFiles,
+      items: createQuickPickItems(
+        searchResult.rankedFiles,
+        query,
+        getGitTrackingState,
+        resolveFileIcon,
+        resolveGitignoredIcon,
+        config,
+        options,
+      ),
+    };
+  }
+
   return {
-    matchedEntries: rankedSearch.matchedCandidates,
-    items: rankedEntries.map(({ candidate: entry, total, breakdown }) => {
+    matchedEntries: searchResult.matchedFiles,
+    items: (searchResult.scoredFiles ?? []).map(({ file: entry, total, breakdown }) => {
       const gitTrackingState = getGitTrackingState(entry);
       const iconPath =
         gitTrackingState === "ignored" ? resolveGitignoredIcon?.(entry) : resolveFileIcon?.(entry);
@@ -123,12 +96,12 @@ export function searchFileItems(
         label: presentation.label,
         description: presentation.description,
         detail: options.debugScoring
-          ? formatDebugScoreDetail(total, breakdown)
+          ? formatDebugScoreDetail(total, breakdown, { full: options.fullDebugScoring })
           : config.picker.showScores
             ? formatScoreDetail(total)
             : undefined,
         alwaysShow: true,
-        ...buildQuickPickItemIconProps(entry, iconPath),
+        ...buildQuickPickItemIconProps(entry, iconPath, options.fallbackFileIcon),
         entry,
       };
     }),
@@ -145,6 +118,7 @@ function createQuickPickItems(
     BetterGoToFileConfig,
     "gitignored" | "picker" | "ranking"
   > = DEFAULT_BETTER_GO_TO_FILE_CONFIG,
+  options: FilePickOptions = {},
 ): FilePickItem[] {
   if (!entries.length) {
     return [
@@ -170,25 +144,10 @@ function createQuickPickItems(
       label: presentation.label,
       description: presentation.description,
       alwaysShow: true,
-      ...buildQuickPickItemIconProps(entry, iconPath),
+      ...buildQuickPickItemIconProps(entry, iconPath, options.fallbackFileIcon),
       entry,
     };
   });
-}
-
-export function shouldIncludeFileEntry(
-  entry: FileEntry,
-  query: string,
-  getGitTrackingState: (entry: FileEntry) => GitTrackingState,
-  config: Pick<BetterGoToFileConfig, "gitignored">,
-): boolean {
-  const gitTrackingState = getGitTrackingState(entry);
-
-  if (gitTrackingState !== "ignored") {
-    return true;
-  }
-
-  return shouldIncludeGitignoredFile(query, config.gitignored);
 }
 
 function formatScoreDetail(score: number): string {
@@ -198,6 +157,7 @@ function formatScoreDetail(score: number): string {
 function buildQuickPickItemIconProps(
   entry: FileEntry,
   iconPath: vscode.IconPath | undefined,
+  fallbackFileIcon: vscode.IconPath | undefined,
 ): Pick<FilePickItem, "iconPath" | "resourceUri"> {
   if (iconPath) {
     return {
@@ -205,7 +165,12 @@ function buildQuickPickItemIconProps(
     };
   }
 
-  return {
-    resourceUri: entry.uri,
-  };
+  return fallbackFileIcon
+    ? {
+        iconPath: fallbackFileIcon,
+        resourceUri: entry.uri,
+      }
+    : {
+        resourceUri: entry.uri,
+      };
 }

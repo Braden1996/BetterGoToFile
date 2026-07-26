@@ -26,3 +26,32 @@ export function mergeGitRefreshRequests(
     ],
   };
 }
+
+export function expandGitRefreshWorkspaceFolderPaths(
+  workspaceFolderPaths: readonly string[],
+  requestedWorkspaceFolderPaths: readonly string[] | undefined,
+  repoRootByWorkspaceFolderPath: ReadonlyMap<string, string | undefined>,
+): readonly string[] | undefined {
+  if (!requestedWorkspaceFolderPaths) {
+    return undefined;
+  }
+
+  const targetPaths = new Set(requestedWorkspaceFolderPaths);
+  const targetRepoRoots = new Set(
+    requestedWorkspaceFolderPaths.flatMap((folderPath) => {
+      const repoRootPath = repoRootByWorkspaceFolderPath.get(folderPath);
+
+      return repoRootPath ? [repoRootPath] : [];
+    }),
+  );
+
+  for (const folderPath of workspaceFolderPaths) {
+    const repoRootPath = repoRootByWorkspaceFolderPath.get(folderPath);
+
+    if (repoRootPath && targetRepoRoots.has(repoRootPath)) {
+      targetPaths.add(folderPath);
+    }
+  }
+
+  return workspaceFolderPaths.filter((folderPath) => targetPaths.has(folderPath));
+}

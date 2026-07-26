@@ -46,6 +46,10 @@ export interface GitConfig {
   readonly refreshDebounceMs: number;
 }
 
+export interface ContributorRelationshipsConfig {
+  readonly backgroundRefresh: boolean;
+}
+
 export interface RankingLexicalConfig {
   readonly basenameExactScore: number;
   readonly pathExactScore: number;
@@ -94,6 +98,7 @@ export interface BetterGoToFileConfig {
   readonly frecency: FrecencyConfig;
   readonly visits: VisitTrackingConfig;
   readonly git: GitConfig;
+  readonly contributorRelationships: ContributorRelationshipsConfig;
   readonly ranking: RankingConfig;
   readonly diagnostics: DiagnosticsConfig;
 }
@@ -141,6 +146,9 @@ export const DEFAULT_BETTER_GO_TO_FILE_CONFIG: BetterGoToFileConfig = {
   visits: DEFAULT_SCORING_VALUES.visits,
   git: {
     refreshDebounceMs: 500,
+  },
+  contributorRelationships: {
+    backgroundRefresh: true,
   },
   ranking: DEFAULT_SCORING_VALUES.ranking,
   diagnostics: {

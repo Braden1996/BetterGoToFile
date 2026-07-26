@@ -7,6 +7,7 @@ export interface IconThemeContribution {
 }
 
 export interface IconThemeData {
+  readonly fonts?: readonly IconThemeFontDefinition[];
   readonly iconDefinitions?: Record<string, IconDefinition>;
   readonly file?: string;
   readonly fileExtensions?: Record<string, string>;
@@ -25,6 +26,21 @@ export interface IconThemeOverrideData {
 
 export interface IconDefinition {
   readonly iconPath?: string;
+  readonly fontCharacter?: string;
+  readonly fontColor?: string;
+  readonly fontSize?: string;
+  readonly fontId?: string;
+}
+
+export interface IconThemeFontDefinition {
+  readonly id?: string;
+  readonly src?: readonly IconThemeFontSource[];
+  readonly size?: string;
+}
+
+export interface IconThemeFontSource {
+  readonly path?: string;
+  readonly format?: string;
 }
 
 export interface IconThemeOverride {

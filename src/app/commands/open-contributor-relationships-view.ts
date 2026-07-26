@@ -9,6 +9,7 @@ import {
 
 const PANEL_TITLE = "Better Go To File: Contributor Relationships";
 const PANEL_VIEW_TYPE = "betterGoToFile.contributorRelationships";
+const VIEW_REFRESH_DEBOUNCE_MS = 200;
 
 interface SelectContributorMessage {
   readonly type: "selectContributor";
@@ -17,11 +18,19 @@ interface SelectContributorMessage {
 }
 
 export class ContributorRelationshipsViewController implements vscode.Disposable {
+  private readonly disposables: vscode.Disposable[] = [];
   private panel: vscode.WebviewPanel | undefined;
   private readonly selectedContributorKeysByWorkspaceFolderPath = new Map<string, string>();
+  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private refreshVersion = 0;
 
-  constructor(private readonly runtime: SearchRuntime) {}
+  constructor(private readonly runtime: SearchRuntime) {
+    this.disposables.push(
+      runtime.onDidChangeContributorRelationships(() => {
+        this.scheduleRefresh();
+      }),
+    );
+  }
 
   async show(): Promise<void> {
     if (!vscode.workspace.workspaceFolders?.length) {
@@ -38,8 +47,19 @@ export class ContributorRelationshipsViewController implements vscode.Disposable
   }
 
   dispose(): void {
+    this.refreshVersion += 1;
+
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
+
     this.panel?.dispose();
     this.panel = undefined;
+
+    for (const disposable of this.disposables) {
+      disposable.dispose();
+    }
   }
 
   private ensurePanel(): vscode.WebviewPanel {
@@ -69,9 +89,31 @@ export class ContributorRelationshipsViewController implements vscode.Disposable
     return this.panel;
   }
 
-  private async refresh(panel: vscode.WebviewPanel): Promise<void> {
+  private scheduleRefresh(): void {
+    if (!this.panel) {
+      return;
+    }
+
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+    }
+
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      const panel = this.panel;
+
+      if (panel) {
+        void this.refresh(panel, false);
+      }
+    }, VIEW_REFRESH_DEBOUNCE_MS);
+  }
+
+  private async refresh(panel: vscode.WebviewPanel, showLoading = true): Promise<void> {
     const refreshVersion = ++this.refreshVersion;
-    panel.webview.html = renderContributorRelationshipsLoadingHtml();
+
+    if (showLoading) {
+      panel.webview.html = renderContributorRelationshipsLoadingHtml();
+    }
 
     try {
       const snapshots = await this.runtime.inspectContributorRelationshipsForSelection(

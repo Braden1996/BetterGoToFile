@@ -1,0 +1,549 @@
+*better-go-to-file.txt*                 Fast, stable, context-aware file search
+
+==============================================================================
+CONTENTS                                                *better-go-to-file-contents*
+
+1. Introduction...............................|better-go-to-file-introduction|
+2. Requirements...............................|better-go-to-file-requirements|
+3. Installation...............................|better-go-to-file-installation|
+4. Setup.............................................|better-go-to-file-setup|
+5. Options.........................................|better-go-to-file-options|
+6. Workspace roots.................................|better-go-to-file-roots|
+7. Engine.........................................|better-go-to-file-engine|
+8. Commands.......................................|better-go-to-file-commands|
+9. Picker mappings........................|better-go-to-file-picker-mappings|
+10. Navigation.................................|better-go-to-file-navigation|
+11. Result stability.............................|better-go-to-file-stability|
+12. Health and troubleshooting......................|better-go-to-file-health|
+13. Development.................................|better-go-to-file-development|
+
+==============================================================================
+INTRODUCTION                                        *better-go-to-file-introduction*
+
+Better Go To File uses the same editor-neutral search engine as the VS Code
+and Cursor extension. A native floating picker communicates with one
+long-lived local engine using newline-delimited JSON over stdio. Typing does
+not start a process, and no Telescope or other Lua plugin is required.
+
+The engine supplies lexical matching, contextual ranking, frecency, local
+query learning, Git tracking state, multi-root indexing, and explicit index
+refreshes.
+
+==============================================================================
+REQUIREMENTS                                        *better-go-to-file-requirements*
+
+- Neovim 0.10 or newer.
+- A release archive requires Node.js or Bun for bin/bgf-engine.js.
+- A source checkout requires Bun for src/sidecar/bgf-engine.ts.
+- Git is optional. Non-Git roots use the filesystem index.
+
+==============================================================================
+INSTALLATION                                        *better-go-to-file-installation*
+
+Releases which include the Neovim adapter provide an archive named:
+
+>
+  better-go-to-file-neovim.tar.gz
+<
+
+The archive contains one top-level plugin directory:
+
+>
+  better-go-to-file.nvim/
+    bin/bgf-engine.js
+    doc/better-go-to-file.txt
+    lua/better_go_to_file/
+    plugin/better-go-to-file.lua
+    engine.json
+    README.md
+<
+
+The better-go-to-file.nvim directory is the plugin root. To install it as a
+native package, extract the archive beneath:
+
+>
+  stdpath("data")/site/pack/better-go-to-file/start/
+<
+
+For example, when stdpath("data") is ~/.local/share/nvim:
+
+>
+  mkdir -p ~/.local/share/nvim/site/pack/better-go-to-file/start
+  tar -xzf ~/Downloads/better-go-to-file-neovim.tar.gz \
+    -C ~/.local/share/nvim/site/pack/better-go-to-file/start
+<
+
+This produces:
+
+>
+  .../site/pack/better-go-to-file/start/better-go-to-file.nvim/
+<
+
+Run `:helptags ALL` if this help file is not found after installation.
+
+Plugin managers which accept a local directory must point at the extracted
+better-go-to-file.nvim directory. For lazy.nvim:
+
+>
+  mkdir -p ~/.local/share/better-go-to-file-dist
+  tar -xzf ~/Downloads/better-go-to-file-neovim.tar.gz \
+    -C ~/.local/share/better-go-to-file-dist
+<
+
+>
+  {
+    dir = vim.fn.expand(
+      "~/.local/share/better-go-to-file-dist/better-go-to-file.nvim"
+    ),
+    name = "better-go-to-file",
+    config = function()
+      require("better_go_to_file").setup({
+        keymaps = { open = "<C-p>" },
+      })
+    end,
+  }
+<
+
+For a source checkout, point a manager or runtimepath at:
+
+>
+  /path/to/BetterGoToFile/editors/neovim
+<
+
+Do not point it at the repository root. The source form requires Bun:
+
+>
+  vim.opt.runtimepath:prepend(
+    "/path/to/BetterGoToFile/editors/neovim"
+  )
+<
+
+Other local-directory managers use the same plugin roots. For vim-plug:
+
+>
+  Plug '~/.local/share/better-go-to-file-dist/better-go-to-file.nvim'
+<
+
+==============================================================================
+SETUP                                                      *better-go-to-file-setup*
+
+No global key is installed by default:
+
+>
+  require("better_go_to_file").setup({
+    keymaps = {
+      open = "<C-p>",
+    },
+  })
+<
+
+Alternatively, map the stable plug mapping:
+
+>
+  vim.keymap.set("n", "<leader>ff", "<Plug>(BetterGoToFile)")
+<
+
+Calling setup() again closes an active picker, stops all existing engines,
+removes an earlier configured keymap when necessary, and applies the new
+configuration.
+
+The complete configuration with defaults is:
+
+>
+  require("better_go_to_file").setup({
+    engine = {
+      command = nil,
+      max_protocol_line_bytes = 16 * 1024 * 1024,
+      request_timeout_ms = 30000,
+      startup_timeout_ms = 120000,
+    },
+    keymaps = {
+      open = nil,
+    },
+    roots = nil,
+    search = {
+      custom_scoring_preset = nil,
+      excluded_directories = nil,
+      gitignored_visibility = "auto",
+      max_file_count = 0,
+      max_visible_results = 100,
+      scoring_preset = "balanced",
+    },
+    state_directory = nil,
+    ui = {
+      border = "rounded",
+      height = 0.55,
+      prompt = " Search files › ",
+      width = 0.72,
+    },
+  })
+<
+
+==============================================================================
+OPTIONS                                                  *better-go-to-file-options*
+
+                                              *better-go-to-file-engine-command*
+engine.command ~
+        Default: nil
+        nil, an argv list, or a function returning an argv list. The command
+        is passed directly to vim.system; no shell is involved. See
+        |better-go-to-file-engine|.
+
+                                  *better-go-to-file-max-protocol-line-bytes*
+engine.max_protocol_line_bytes ~
+        Default: 16777216 (16 MiB)
+        Maximum response line accepted from the engine. Must be an integer
+        from 1024 through 67108864.
+
+                                     *better-go-to-file-request-timeout-ms*
+engine.request_timeout_ms ~
+        Default: 30000
+        Timeout for search and selection requests. Graceful shutdown uses
+        this value capped at one second. Must be an integer from 100 through
+        600000 milliseconds.
+
+                                     *better-go-to-file-startup-timeout-ms*
+engine.startup_timeout_ms ~
+        Default: 120000
+        Timeout for process startup, the initial index, and explicit refresh
+        requests. Must be an integer from 100 through 600000 milliseconds.
+
+                                                *better-go-to-file-keymap-open*
+keymaps.open ~
+        Default: nil
+        Optional normal-mode mapping used to open the picker.
+
+                                                     *better-go-to-file-roots-option*
+roots ~
+        Default: nil
+        nil, a list, or a function returning a list. A list item is a path
+        string or { path = "...", name = "..." }. See
+        |better-go-to-file-roots|.
+
+                                      *better-go-to-file-custom-scoring-preset*
+search.custom_scoring_preset ~
+        Default: nil
+        Optional Lua table layered over search.scoring_preset. The outer
+        setup keys use snake_case, but nested scoring override keys use
+        camelCase.
+
+        Supported top-level and visit keys:
+
+        frecencyHalfLifeDays
+        visits.implicitOpenWeight
+        visits.explicitOpenWeight
+        visits.editorDwellMs
+        visits.duplicateVisitWindowMs
+
+        Supported ranking.lexical keys:
+
+        basenameExactScore, pathExactScore, basenamePrefixScore,
+        pathPrefixScore, basenameBoundaryScore, pathBoundaryScore,
+        basenameSubstringScore, pathSubstringScore, basenameFuzzyBonus,
+        pathFuzzyBonus
+
+        Supported ranking.context keys:
+
+        frecencyQueryMultiplier, frecencyBrowseMultiplier,
+        trackedQueryBoost, ignoredQueryPenalty, untrackedQueryPenalty,
+        openQueryBoost, activeQueryBoost, sameDirectoryQueryBoost,
+        sharedPrefixSegmentQueryBoost, sharedPrefixSingleQueryBoost
+
+        Unknown keys, non-numeric or non-finite values, and invalid object
+        shapes are ignored. Negative frecencyHalfLifeDays values are clamped
+        to 1. Other negative numeric overrides are clamped to 0, and visit
+        timing fields are rounded to integers. Example:
+
+>
+  search = {
+    scoring_preset = "balanced",
+    custom_scoring_preset = {
+      frecencyHalfLifeDays = 14,
+      visits = {
+        explicitOpenWeight = 3,
+      },
+      ranking = {
+        lexical = {
+          basenameExactScore = 6500,
+        },
+        context = {
+          frecencyQueryMultiplier = 165,
+        },
+      },
+    },
+  }
+<
+
+        Neovim currently records explicit picker selections. The shared
+        schema accepts implicit-open and dwell settings, but this adapter
+        does not currently produce implicit editor-dwell visits.
+
+                                      *better-go-to-file-excluded-directories*
+search.excluded_directories ~
+        Default: nil
+        A list of directory segment names. nil uses the engine defaults:
+        .git, node_modules, dist, out, .next, .nx, .turbo, and coverage.
+        Supplying a list replaces rather than extends those defaults. The
+        list accepts at most 256 non-empty items.
+
+                                  *better-go-to-file-gitignored-visibility*
+search.gitignored_visibility ~
+        Default: "auto"
+        "show" includes ignored files. "hide" excludes them. "auto" reveals
+        directly indexed ignored files only for an exact
+        filename-with-extension query.
+
+                                         *better-go-to-file-max-file-count*
+search.max_file_count ~
+        Default: 0
+        Maximum indexed files across all roots. 0 means unlimited. Must be
+        an integer from 0 through 10000000.
+
+                                    *better-go-to-file-max-visible-results*
+search.max_visible_results ~
+        Default: 100
+        Maximum result rows returned to the picker. Must be an integer from
+        1 through 1000.
+
+                                          *better-go-to-file-scoring-preset*
+search.scoring_preset ~
+        Default: "balanced"
+        One of "balanced", "exact", "recent", "nearby", or "fuzzy".
+
+                                           *better-go-to-file-state-directory*
+state_directory ~
+        Default:
+          stdpath("state") .. "/better-go-to-file/neovim"
+        Base directory for frecency and query-selection persistence. Every
+        distinct root set gets an isolated hashed subdirectory.
+
+                                                  *better-go-to-file-ui-border*
+ui.border ~
+        Default: "rounded"
+        One of "bold", "double", "none", "rounded", "shadow", "single", or
+        "solid".
+
+                                                  *better-go-to-file-ui-height*
+ui.height ~
+        Default: 0.55
+        Results-window fraction of editor height, from 0.15 through 0.9.
+
+                                                  *better-go-to-file-ui-prompt*
+ui.prompt ~
+        Default: " Search files › "
+        Prompt-buffer chrome. It is stripped before every search and never
+        enters ranking or query-learning state.
+
+                                                   *better-go-to-file-ui-width*
+ui.width ~
+        Default: 0.72
+        Picker fraction of editor width, from 0.2 through 1.
+
+==============================================================================
+WORKSPACE ROOTS                                          *better-go-to-file-roots*
+
+With roots = nil, the adapter starts from the current buffer path, finds the
+nearest ancestor containing .git, and falls back to the current working
+directory.
+
+Roots may be path strings or tables with display names:
+
+>
+  require("better_go_to_file").setup({
+    roots = {
+      "/workspace/api",
+      { path = "/workspace/web", name = "frontend" },
+    },
+  })
+<
+
+A function receives a context table containing bufnr:
+
+>
+  require("better_go_to_file").setup({
+    roots = function(context)
+      local path = vim.api.nvim_buf_get_name(context.bufnr)
+
+      return {
+        vim.fs.root(path, ".git") or vim.uv.cwd(),
+      }
+    end,
+  })
+<
+
+Paths are expanded, normalized, resolved through the filesystem when
+possible, deduplicated, and sorted. Every path must be an existing directory.
+A root set supports at most 32 roots.
+
+One persistent engine is retained per distinct root set. Up to four root-set
+clients are kept. Using a fifth stops and evicts the least recently used
+client. Each set uses a separate hashed state subdirectory.
+
+==============================================================================
+ENGINE                                                  *better-go-to-file-engine*
+
+The adapter resolves its engine in this order:
+
+1. engine.command, as an argv list or function returning one.
+2. Executable bin/bgf-engine (bin/bgf-engine.exe on Windows).
+3. bin/bgf-engine.js, using Node.js first and Bun second.
+4. In a repository checkout:
+     bun run <repository>/src/sidecar/bgf-engine.ts
+
+An explicit command is always an argv list:
+
+>
+  require("better_go_to_file").setup({
+    engine = {
+      command = { "node", "/absolute/path/to/bgf-engine.js" },
+    },
+  })
+<
+
+The engine starts lazily when a picker or reindex first needs it. It remains
+alive for later searches in the same root set. It stops when evicted, when
+setup() is called again, or when Neovim exits.
+
+==============================================================================
+COMMANDS                                                *better-go-to-file-commands*
+
+                                                    *:BetterGoToFile*
+:BetterGoToFile [query]
+        Open the picker, optionally with initial query text. Opening an
+        already active picker focuses its prompt.
+
+                                             *:BetterGoToFileReindex*
+:BetterGoToFileReindex
+        Rebuild the current root set's index and report its file count. The
+        visible revision is not changed. Refreshed data becomes eligible on
+        the next actual input change.
+
+                                     *:checkhealth-better-go-to-file*
+:checkhealth better_go_to_file
+        Check the Neovim version, resolved engine argv, workspace roots,
+        state directory, active engine count, status, and last fatal reason.
+
+Saving a file inside an active root set requests a debounced background
+reindex. Recursive filesystem watchers are not installed. Use
+:BetterGoToFileReindex after external or bulk filesystem changes.
+
+==============================================================================
+PICKER MAPPINGS                                  *better-go-to-file-picker-mappings*
+
+These mappings are local to the prompt buffer in insert and normal mode:
+
+<CR>                    Open in the original window.
+<C-s>                   Open in a horizontal split.
+<C-v>                   Open in a vertical split.
+<C-t>                   Open in a new tab.
+<C-n>, <Down>           Select the next result.
+<C-p>, <Up>             Select the previous result.
+<PageDown>              Move forward ten results.
+<PageUp>                Move backward ten results.
+<Esc>, <C-c>            Close and restore the original window.
+
+Selection movement wraps around the result list.
+
+==============================================================================
+NAVIGATION                                          *better-go-to-file-navigation*
+
+Append :line or :line:column to a query:
+
+>
+  queryCompiler:42
+  queryCompiler:42:7
+<
+
+The suffix is removed before ranking. After the selected file opens, line and
+column values are clamped to the buffer. Columns are character positions and
+work with UTF-8 text.
+
+The Neovim adapter does not currently implement query@symbol navigation. An
+@symbol suffix does not invoke a symbol picker. Use a Neovim or LSP command
+after opening the file.
+
+==============================================================================
+RESULT STABILITY                                    *better-go-to-file-stability*
+
+The initial picker open and every actual prompt-value change receive a
+client-wide, monotonically increasing revision from the root set's client.
+Duplicate editor events carrying the same current value do not create
+another revision. Returning to an earlier value after an intervening change
+is a new input change and receives a newer revision.
+
+For each revision:
+
+1. The adapter uses the raw query and immutable context captured when the
+   picker opened.
+2. Existing rows remain unchanged while the new request is pending.
+3. The current result or error can replace the rows at most once.
+4. Late, stale, duplicate, mismatched, and closed-picker responses are
+   discarded.
+
+Resize events, process status, saves, reindex completion, and other background
+work cannot reorder or republish a visible revision. Refreshed index data
+first becomes eligible on the next actual input change.
+
+Accepting while the current revision is pending locks the prompt and waits
+for that exact revision. A result from the previous query is never opened.
+
+==============================================================================
+HEALTH AND TROUBLESHOOTING                              *better-go-to-file-health*
+
+Run:
+
+>
+  :checkhealth better_go_to_file
+<
+
+Common problems:
+
+No engine found ~
+        Install Node.js or Bun for a release archive. For a source checkout,
+        install Bun or configure engine.command.
+
+Wrong plugin root ~
+        Point runtimepath or the manager at the extracted
+        better-go-to-file.nvim directory, or at editors/neovim in a source
+        checkout.
+
+Invalid root ~
+        Make each configured root an existing directory, or remove roots to
+        use the nearest Git root/current working directory.
+
+State directory error ~
+        Set state_directory to a writable location.
+
+Stale files after external changes ~
+        Run :BetterGoToFileReindex, then change the prompt to create a new
+        revision.
+
+Engine failure ~
+        Inspect :messages and run health again. After correcting the command,
+        restart Neovim or call setup() again.
+
+==============================================================================
+DEVELOPMENT                                          *better-go-to-file-development*
+
+From the repository root:
+
+>
+  bun install --frozen-lockfile
+  bun run test:neovim
+  bun run bundle:engine
+  bun run package:neovim
+<
+
+package:neovim writes:
+
+>
+  dist/release/better-go-to-file-neovim.tar.gz
+<
+
+Run the complete repository validation with:
+
+>
+  bun run check
+<
+
+vim:tw=78:ts=8:noet:ft=help:norl:

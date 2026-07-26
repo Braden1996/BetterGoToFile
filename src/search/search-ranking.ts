@@ -1,8 +1,27 @@
 import { DEFAULT_BETTER_GO_TO_FILE_CONFIG, type RankingConfig } from "../config/schema";
 import type { GitTrackingState } from "../workspace";
+import {
+  analyzeLexicalConfidence,
+  gateContextualScore,
+  type LexicalConfidence,
+} from "./lexical-confidence";
+import {
+  createBasenameAcronym,
+  createLetterPresenceMask,
+  findBasenameAcronymMatchIndex,
+  stripFinalExtension,
+  stripModuleRoleSuffix,
+} from "./lexical-path-features";
+import {
+  createStructuredLexicalTarget,
+  matchStructuredLexicalTarget,
+  type StructuredLexicalTarget,
+} from "./structured-lexical-match";
+import { normalizeSearchQuery } from "./search-query";
 
-const AMBIGUITY_CANDIDATE_COUNT_CAP = 500;
+const DIRECTORY_SEGMENT_CACHE_LIMIT = 50_000;
 const GIT_PRIOR_SCORE_SCALE = 600;
+const QUERY_SELECTION_SCORE_SCALE = 240;
 const SHORT_QUERY_FRECENCY_TRANSITION_LENGTH = 3;
 
 export interface SearchCandidate {
@@ -14,6 +33,10 @@ export interface SearchCandidate {
   readonly packageRootIdentity?: string;
   readonly workspaceFolderPath?: string;
   readonly searchBasename: string;
+  readonly searchBasenameAcronym?: string;
+  readonly searchFilenameStem?: string;
+  readonly searchModuleStem?: string;
+  readonly searchLetterMask?: number;
   readonly searchPath: string;
 }
 
@@ -26,12 +49,18 @@ export interface SearchContext<T extends SearchCandidate = SearchCandidate> {
   readonly openPaths?: ReadonlySet<string>;
   readonly openIdentityPaths?: ReadonlySet<string>;
   readonly getFrecencyScore?: (relativePath: string) => number;
+  readonly getQuerySelectionScore?: (relativePath: string) => number;
   readonly getGitPrior?: (candidate: T) => number;
+  readonly getContributorPrior?: (candidate: T) => number;
+  readonly getSessionPrior?: (candidate: T) => number;
   readonly getGitTrackingState?: (candidate: T) => GitTrackingState;
 }
 
 export type TokenMatchKind =
   | "basenameExact"
+  | "basenameStemExact"
+  | "basenameModuleStemExact"
+  | "basenameAcronym"
   | "pathExact"
   | "pathPrefix"
   | "pathBoundary"
@@ -73,6 +102,8 @@ export interface ContextScoreBreakdown {
 export interface GitPriorScoreBreakdown {
   readonly total: number;
   readonly rawPrior: number;
+  readonly contributorPrior: number;
+  readonly sessionPrior: number;
   readonly ambiguity: number;
 }
 
@@ -91,6 +122,11 @@ interface ScoredSearchCandidate<T extends SearchCandidate = SearchCandidate> {
 
 interface RankedSearchCandidatesResult<T extends SearchCandidate = SearchCandidate> {
   readonly rankedCandidates: readonly T[];
+  readonly matchedCandidates: readonly T[];
+}
+
+interface ScoredSearchCandidatesResult<T extends SearchCandidate = SearchCandidate> {
+  readonly rankedCandidates: readonly ScoredSearchCandidate<T>[];
   readonly matchedCandidates: readonly T[];
 }
 
@@ -124,11 +160,33 @@ interface RankedSearchCandidate<T extends SearchCandidate = SearchCandidate> {
 }
 
 interface TokenMatchSummary {
+  readonly pathIndex: number;
   readonly segmentIndex: number;
   readonly region: TokenMatchRegion;
 }
 
+interface PlannedQueryToken {
+  readonly originalIndex: number;
+  readonly token: string;
+}
+
+interface ContextualPriorGate {
+  readonly contextualPriorScale: number;
+  readonly contextualScoreCap: number;
+}
+
+interface LexicalConfidenceCohort {
+  runnerUpScore: number;
+  topScore: number;
+}
+
+const CLOSED_CONTEXTUAL_PRIOR_GATE: ContextualPriorGate = {
+  contextualPriorScale: 0,
+  contextualScoreCap: 0,
+};
+
 const packageRootMatchTargetCache = new WeakMap<SearchCandidate, PackageRootMatchTarget | null>();
+const structuredLexicalTargetCache = new WeakMap<SearchCandidate, StructuredLexicalTarget>();
 const directorySegmentsCache = new Map<string, readonly string[]>();
 
 export function rankSearchCandidates<T extends SearchCandidate>(
@@ -147,6 +205,41 @@ export function rankSearchCandidates<T extends SearchCandidate>(
   ).rankedCandidates.slice();
 }
 
+/**
+ * Tests only the editor-neutral lexical predicate used by ranking.
+ *
+ * SearchEngine uses this for currently hidden candidates so its incremental
+ * cache remains independent from mutable Git visibility. Keeping hidden
+ * lexical matches in the cache means a file can become visible without
+ * requiring the user to alter their query a second time.
+ */
+export function isSearchCandidateMatch(
+  candidate: SearchCandidate,
+  query: string,
+  ranking: RankingConfig = DEFAULT_BETTER_GO_TO_FILE_CONFIG.ranking,
+): boolean {
+  const normalizedQuery = normalizeSearchQuery(query);
+
+  if (!normalizedQuery) {
+    return true;
+  }
+
+  const tokens = normalizedQuery.split(/\s+/);
+  const validateDistinctOccurrences = hasRepeatedTokens(tokens);
+  const queryLetterMask = createLetterPresenceMask(normalizedQuery);
+
+  return (
+    scoreCandidateLexicalTotal(
+      candidate,
+      tokens,
+      planQueryTokens(tokens),
+      validateDistinctOccurrences,
+      queryLetterMask,
+      ranking,
+    ) !== null
+  );
+}
+
 export function collectRankedSearchCandidates<T extends SearchCandidate>(
   candidates: readonly T[],
   query: string,
@@ -154,63 +247,78 @@ export function collectRankedSearchCandidates<T extends SearchCandidate>(
   limit = 200,
   ranking: RankingConfig = DEFAULT_BETTER_GO_TO_FILE_CONFIG.ranking,
 ): RankedSearchCandidatesResult<T> {
-  const normalizedQuery = query.trim().toLowerCase();
+  const normalizedQuery = normalizeSearchQuery(query);
   const queryStrength = computeQueryStrength(normalizedQuery);
   const activeDirectory = getDirectory(context.activePath);
 
   if (!normalizedQuery) {
-    const ranked: RankedSearchCandidate<T>[] = [];
+    const ranked = new BoundedRankedCandidateHeap<T, RankedSearchCandidate<T>>(limit);
 
     for (const candidate of candidates) {
-      insertRankedCandidate(
-        ranked,
-        {
-          candidate,
-          lexical: 0,
-          total: computeContextScore(candidate, context, activeDirectory, queryStrength, ranking),
-        },
-        limit,
-      );
+      ranked.add({
+        candidate,
+        lexical: 0,
+        total: computeContextScore(candidate, context, activeDirectory, queryStrength, ranking),
+      });
     }
 
     return {
-      rankedCandidates: ranked.map(({ candidate }) => candidate),
+      rankedCandidates: ranked.toSortedArray().map(({ candidate }) => candidate),
       matchedCandidates: candidates,
     };
   }
 
-  const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
-  const lexicalMatches: { candidate: T; lexical: number }[] = [];
+  const tokens = normalizedQuery.split(/\s+/);
+  const tokenPlan = planQueryTokens(tokens);
+  const validateDistinctOccurrences = hasRepeatedTokens(tokens);
+  const queryLetterMask = createLetterPresenceMask(normalizedQuery);
+  const matchedCandidates: T[] = [];
+  const lexicalScores: number[] = [];
+  const lexicalConfidenceCohort = createLexicalConfidenceCohort();
 
   for (const candidate of candidates) {
-    const lexical = scoreCandidateLexicalTotal(candidate, tokens, ranking);
+    const lexical = scoreCandidateLexicalTotal(
+      candidate,
+      tokens,
+      tokenPlan,
+      validateDistinctOccurrences,
+      queryLetterMask,
+      ranking,
+    );
 
     if (lexical !== null) {
-      lexicalMatches.push({ candidate, lexical });
+      matchedCandidates.push(candidate);
+      lexicalScores.push(lexical);
+      recordLexicalConfidenceScore(lexicalConfidenceCohort, lexical);
     }
   }
 
-  const ambiguity = computeAmbiguity(lexicalMatches.length);
-  const ranked: RankedSearchCandidate<T>[] = [];
+  const lexicalConfidence = analyzeLexicalConfidence(
+    getLexicalConfidenceScores(lexicalConfidenceCohort),
+    {
+      matchedCandidateCount: matchedCandidates.length,
+    },
+  );
+  const contextualPriorGate = createContextualPriorGate(lexicalConfidence, queryStrength);
+  const ranked = new BoundedRankedCandidateHeap<T, RankedSearchCandidate<T>>(limit);
 
-  for (const { candidate, lexical } of lexicalMatches) {
-    insertRankedCandidate(
-      ranked,
-      {
-        candidate,
-        lexical,
-        total:
-          lexical +
-          computeContextScore(candidate, context, activeDirectory, queryStrength, ranking) +
-          computeGitPriorScore(candidate, context, ambiguity * queryStrength),
-      },
-      limit,
-    );
+  for (let index = 0; index < matchedCandidates.length; index += 1) {
+    const candidate = matchedCandidates[index];
+    const lexical = lexicalScores[index];
+
+    ranked.add({
+      candidate,
+      lexical,
+      total:
+        lexical +
+        computeContextScore(candidate, context, activeDirectory, queryStrength, ranking) +
+        computeGitPriorScore(candidate, context, contextualPriorGate),
+    });
   }
 
   return {
-    rankedCandidates: ranked.map(({ candidate }) => candidate),
-    matchedCandidates: lexicalMatches.map(({ candidate }) => candidate),
+    rankedCandidates: ranked.toSortedArray().map(({ candidate }) => candidate),
+    matchedCandidates,
   };
 }
 
@@ -221,12 +329,28 @@ export function scoreSearchCandidates<T extends SearchCandidate>(
   limit = 200,
   ranking: RankingConfig = DEFAULT_BETTER_GO_TO_FILE_CONFIG.ranking,
 ): ScoredSearchCandidate<T>[] {
-  const normalizedQuery = query.trim().toLowerCase();
+  return collectScoredSearchCandidates(
+    candidates,
+    query,
+    context,
+    limit,
+    ranking,
+  ).rankedCandidates.slice();
+}
+
+export function collectScoredSearchCandidates<T extends SearchCandidate>(
+  candidates: readonly T[],
+  query: string,
+  context: SearchContext<T> = {},
+  limit = 200,
+  ranking: RankingConfig = DEFAULT_BETTER_GO_TO_FILE_CONFIG.ranking,
+): ScoredSearchCandidatesResult<T> {
+  const normalizedQuery = normalizeSearchQuery(query);
   const queryStrength = computeQueryStrength(normalizedQuery);
   const activeDirectory = getDirectory(context.activePath);
 
   if (!normalizedQuery) {
-    const ranked: ScoredSearchCandidate<T>[] = [];
+    const ranked = new BoundedRankedCandidateHeap<T, ScoredSearchCandidate<T>>(limit);
 
     for (const candidate of candidates) {
       const lexicalBreakdown = createEmptyLexicalScoreBreakdown();
@@ -237,42 +361,63 @@ export function scoreSearchCandidates<T extends SearchCandidate>(
         queryStrength,
         ranking,
       );
-      const gitPriorBreakdown = computeGitPriorBreakdown(candidate, context, 0);
-
-      insertRankedCandidate(
-        ranked,
-        {
-          candidate,
-          lexical: 0,
-          total: contextBreakdown.total + gitPriorBreakdown.total,
-          breakdown: {
-            lexical: lexicalBreakdown,
-            context: contextBreakdown,
-            gitPrior: gitPriorBreakdown,
-          },
-        },
-        limit,
+      const gitPriorBreakdown = computeGitPriorBreakdown(
+        candidate,
+        context,
+        CLOSED_CONTEXTUAL_PRIOR_GATE,
       );
+
+      ranked.add({
+        candidate,
+        lexical: 0,
+        total: contextBreakdown.total + gitPriorBreakdown.total,
+        breakdown: {
+          lexical: lexicalBreakdown,
+          context: contextBreakdown,
+          gitPrior: gitPriorBreakdown,
+        },
+      });
     }
 
-    return ranked;
+    return {
+      matchedCandidates: candidates,
+      rankedCandidates: ranked.toSortedArray(),
+    };
   }
 
-  const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+  const tokens = normalizedQuery.split(/\s+/);
+  const tokenPlan = planQueryTokens(tokens);
+  const validateDistinctOccurrences = hasRepeatedTokens(tokens);
+  const queryLetterMask = createLetterPresenceMask(normalizedQuery);
   const lexicalMatches: { candidate: T; lexicalBreakdown: LexicalScoreBreakdown }[] = [];
+  const lexicalConfidenceCohort = createLexicalConfidenceCohort();
 
   for (const candidate of candidates) {
-    const lexicalBreakdown = scoreCandidateLexical(candidate, tokens, ranking);
+    const lexicalBreakdown = scoreCandidateLexical(
+      candidate,
+      tokens,
+      tokenPlan,
+      validateDistinctOccurrences,
+      queryLetterMask,
+      ranking,
+    );
 
     if (lexicalBreakdown === null) {
       continue;
     }
 
     lexicalMatches.push({ candidate, lexicalBreakdown });
+    recordLexicalConfidenceScore(lexicalConfidenceCohort, lexicalBreakdown.total);
   }
 
-  const ambiguity = computeAmbiguity(lexicalMatches.length);
-  const topRanked: ScoredSearchCandidate<T>[] = [];
+  const lexicalConfidence = analyzeLexicalConfidence(
+    getLexicalConfidenceScores(lexicalConfidenceCohort),
+    {
+      matchedCandidateCount: lexicalMatches.length,
+    },
+  );
+  const contextualPriorGate = createContextualPriorGate(lexicalConfidence, queryStrength);
+  const topRanked = new BoundedRankedCandidateHeap<T, ScoredSearchCandidate<T>>(limit);
 
   for (const { candidate, lexicalBreakdown } of lexicalMatches) {
     const contextBreakdown = computeContextBreakdown(
@@ -282,38 +427,25 @@ export function scoreSearchCandidates<T extends SearchCandidate>(
       queryStrength,
       ranking,
     );
-    const gitPriorBreakdown = computeGitPriorBreakdown(
-      candidate,
-      context,
-      ambiguity * queryStrength,
-    );
+    const gitPriorBreakdown = computeGitPriorBreakdown(candidate, context, contextualPriorGate);
     const lexical = lexicalBreakdown.total;
 
-    insertRankedCandidate(
-      topRanked,
-      {
-        candidate,
-        lexical,
-        total: lexical + contextBreakdown.total + gitPriorBreakdown.total,
-        breakdown: {
-          lexical: lexicalBreakdown,
-          context: contextBreakdown,
-          gitPrior: gitPriorBreakdown,
-        },
+    topRanked.add({
+      candidate,
+      lexical,
+      total: lexical + contextBreakdown.total + gitPriorBreakdown.total,
+      breakdown: {
+        lexical: lexicalBreakdown,
+        context: contextBreakdown,
+        gitPrior: gitPriorBreakdown,
       },
-      limit,
-    );
+    });
   }
 
-  return topRanked;
-}
-
-function computeAmbiguity(candidateCount: number): number {
-  if (candidateCount <= 0) {
-    return 0;
-  }
-
-  return clamp(Math.log1p(candidateCount) / Math.log1p(AMBIGUITY_CANDIDATE_COUNT_CAP), 0, 1);
+  return {
+    matchedCandidates: lexicalMatches.map(({ candidate }) => candidate),
+    rankedCandidates: topRanked.toSortedArray(),
+  };
 }
 
 function compareSearchCandidates(left: SearchCandidate, right: SearchCandidate): number {
@@ -327,13 +459,21 @@ function compareSearchCandidates(left: SearchCandidate, right: SearchCandidate):
 function scoreCandidateLexical(
   candidate: SearchCandidate,
   tokens: readonly string[],
+  tokenPlan: readonly PlannedQueryToken[],
+  validateDistinctOccurrences: boolean,
+  queryLetterMask: number,
   ranking: RankingConfig,
 ): LexicalScoreBreakdown | null {
+  if (!candidateContainsQueryLetters(candidate, queryLetterMask)) {
+    return null;
+  }
+
   let total = 0;
   const matches: TokenMatch[] = [];
+  matches.length = tokens.length;
   const packageRootTarget = getPackageRootMatchTarget(candidate);
 
-  for (const token of tokens) {
+  for (const { originalIndex, token } of tokenPlan) {
     const tokenMatch = scoreToken(candidate, token, ranking, packageRootTarget);
 
     if (tokenMatch === null) {
@@ -341,7 +481,11 @@ function scoreCandidateLexical(
     }
 
     total += tokenMatch.score;
-    matches.push(tokenMatch);
+    matches[originalIndex] = tokenMatch;
+  }
+
+  if (validateDistinctOccurrences && !hasDistinctStructuredTokenOccurrences(candidate, tokens)) {
+    return null;
   }
 
   const queryStructureBonus = computeQueryStructureBonus(matches, ranking);
@@ -365,13 +509,28 @@ function scoreCandidateLexical(
 function scoreCandidateLexicalTotal(
   candidate: SearchCandidate,
   tokens: readonly string[],
+  tokenPlan: readonly PlannedQueryToken[],
+  validateDistinctOccurrences: boolean,
+  queryLetterMask: number,
   ranking: RankingConfig,
 ): number | null {
-  let total = 0;
-  const matches: TokenMatchSummary[] = [];
+  if (!candidateContainsQueryLetters(candidate, queryLetterMask)) {
+    return null;
+  }
+
   const packageRootTarget = getPackageRootMatchTarget(candidate);
 
-  for (const token of tokens) {
+  if (tokens.length === 1) {
+    const tokenMatch = scoreToken(candidate, tokens[0], ranking, packageRootTarget);
+
+    return tokenMatch === null ? null : tokenMatch.score - candidate.relativePath.length * 0.08;
+  }
+
+  let total = 0;
+  const matches: TokenMatchSummary[] = [];
+  matches.length = tokens.length;
+
+  for (const { originalIndex, token } of tokenPlan) {
     const tokenMatch = scoreToken(candidate, token, ranking, packageRootTarget);
 
     if (tokenMatch === null) {
@@ -379,16 +538,68 @@ function scoreCandidateLexicalTotal(
     }
 
     total += tokenMatch.score;
-    matches.push({
+    matches[originalIndex] = {
+      pathIndex: tokenMatch.pathIndex,
       segmentIndex: tokenMatch.segmentIndex,
       region: tokenMatch.region,
-    });
+    };
+  }
+
+  if (validateDistinctOccurrences && !hasDistinctStructuredTokenOccurrences(candidate, tokens)) {
+    return null;
   }
 
   total += computeQueryStructureBonusFromSummaries(matches, ranking);
   total -= candidate.relativePath.length * 0.08;
 
   return total;
+}
+
+/**
+ * Membership checks are commutative, so test the likeliest selective tokens
+ * first while retaining the user's original order for structural scoring.
+ * Length is a cheap corpus-independent selectivity proxy; a future SearchCorpus
+ * can replace it with posting cardinality without changing ranking semantics.
+ */
+function planQueryTokens(tokens: readonly string[]): readonly PlannedQueryToken[] {
+  if (tokens.length <= 1) {
+    return tokens.map((token, originalIndex) => ({ originalIndex, token }));
+  }
+
+  return tokens
+    .map((token, originalIndex) => ({ originalIndex, token }))
+    .sort(
+      (left, right) =>
+        right.token.length - left.token.length || left.originalIndex - right.originalIndex,
+    );
+}
+
+function hasRepeatedTokens(tokens: readonly string[]): boolean {
+  return tokens.length > 1 && new Set(tokens).size !== tokens.length;
+}
+
+function candidateContainsQueryLetters(
+  candidate: SearchCandidate,
+  queryLetterMask: number,
+): boolean {
+  const candidateMask =
+    candidate.searchLetterMask ?? createLetterPresenceMask(candidate.searchPath);
+
+  return (candidateMask & queryLetterMask) === queryLetterMask;
+}
+
+function hasDistinctStructuredTokenOccurrences(
+  candidate: SearchCandidate,
+  tokens: readonly string[],
+): boolean {
+  let target = structuredLexicalTargetCache.get(candidate);
+
+  if (!target) {
+    target = createStructuredLexicalTarget(candidate.relativePath);
+    structuredLexicalTargetCache.set(candidate, target);
+  }
+
+  return matchStructuredLexicalTarget(target, tokens.join(" ")) !== null;
 }
 
 function scoreToken(
@@ -406,6 +617,31 @@ function scoreToken(
       token,
       "basenameExact",
       lexical.basenameExactScore - candidate.basename.length,
+      basenamePathIndex,
+      candidate.searchPath,
+      "basename",
+    );
+  }
+
+  if (getSearchFilenameStem(candidate) === token) {
+    return createTokenMatch(
+      token,
+      "basenameStemExact",
+      interpolateScore(lexical.basenamePrefixScore, lexical.basenameExactScore, 0.82) -
+        candidate.basename.length,
+      basenamePathIndex,
+      candidate.searchPath,
+      "basename",
+    );
+  }
+
+  if (getSearchModuleStem(candidate) === token) {
+    return createTokenMatch(
+      token,
+      "basenameModuleStemExact",
+      interpolateScore(lexical.basenamePrefixScore, lexical.basenameExactScore, 0.82) -
+        120 -
+        candidate.basename.length,
       basenamePathIndex,
       candidate.searchPath,
       "basename",
@@ -457,6 +693,25 @@ function scoreToken(
       "basenameBoundary",
       lexical.basenameBoundaryScore - basenameBoundaryIndex * 6 - candidate.basename.length,
       basenamePathIndex + basenameBoundaryIndex,
+      candidate.searchPath,
+      "basename",
+    );
+  }
+
+  const basenameAcronymIndex = findBasenameAcronymMatchIndex(
+    candidate.basename,
+    candidate.searchBasenameAcronym ?? createBasenameAcronym(candidate.basename),
+    token,
+  );
+
+  if (basenameAcronymIndex >= 0) {
+    return createTokenMatch(
+      token,
+      "basenameAcronym",
+      Math.min(lexical.basenamePrefixScore - 100, lexical.basenameBoundaryScore + 240) -
+        basenameAcronymIndex * 6 -
+        candidate.basename.length,
+      basenamePathIndex + basenameAcronymIndex,
       candidate.searchPath,
       "basename",
     );
@@ -556,6 +811,22 @@ function findBoundaryIndex(original: string, lower: string, token: string): numb
   return -1;
 }
 
+function getSearchFilenameStem(candidate: SearchCandidate): string {
+  if (candidate.searchFilenameStem !== undefined) {
+    return candidate.searchFilenameStem;
+  }
+
+  return stripFinalExtension(candidate.searchBasename);
+}
+
+function getSearchModuleStem(candidate: SearchCandidate): string {
+  if (candidate.searchModuleStem !== undefined) {
+    return candidate.searchModuleStem;
+  }
+
+  return stripModuleRoleSuffix(getSearchFilenameStem(candidate));
+}
+
 function scoreFuzzyToken(token: string, original: string, lower: string): FuzzyMatch | null {
   let cursor = 0;
   let previousIndex = -1;
@@ -624,6 +895,7 @@ function computeContextBreakdown<T extends SearchCandidate>(
   const candidateIdentity = getCandidateIdentity(candidate);
   const candidatePackageRootIdentity = getCandidatePackageRootIdentity(candidate);
   const frecencyScore = context.getFrecencyScore?.(candidateIdentity) ?? 0;
+  const querySelectionScore = context.getQuerySelectionScore?.(candidateIdentity) ?? 0;
   const addContribution = (label: string, score: number): void => {
     if (score !== 0) {
       contributions.push({ label, score });
@@ -641,6 +913,13 @@ function computeContextBreakdown<T extends SearchCandidate>(
             queryStrength,
           ),
       ),
+    );
+  }
+
+  if (querySelectionScore > 0) {
+    addContribution(
+      "query-selection",
+      Math.round(Math.log2(1 + querySelectionScore) * QUERY_SELECTION_SCORE_SCALE),
     );
   }
 
@@ -729,6 +1008,7 @@ function computeContextScore<T extends SearchCandidate>(
   const candidatePackageRootIdentity = getCandidatePackageRootIdentity(candidate);
   let total = 0;
   const frecencyScore = context.getFrecencyScore?.(candidateIdentity) ?? 0;
+  const querySelectionScore = context.getQuerySelectionScore?.(candidateIdentity) ?? 0;
 
   if (frecencyScore > 0) {
     total += Math.round(
@@ -739,6 +1019,10 @@ function computeContextScore<T extends SearchCandidate>(
           queryStrength,
         ),
     );
+  }
+
+  if (querySelectionScore > 0) {
+    total += Math.round(Math.log2(1 + querySelectionScore) * QUERY_SELECTION_SCORE_SCALE);
   }
 
   const gitTrackingState = context.getGitTrackingState?.(candidate);
@@ -1001,6 +1285,10 @@ function computeQueryStructureBonusFromSummaries(
   for (let index = 1; index < matches.length; index += 1) {
     const gap = matches[index].segmentIndex - matches[index - 1].segmentIndex;
 
+    if (matches[index].pathIndex <= matches[index - 1].pathIndex) {
+      bonus -= Math.max(900, ranking.lexical.pathBoundaryScore * 0.7);
+    }
+
     if (gap <= 0) {
       continue;
     }
@@ -1032,6 +1320,15 @@ function getDirectorySegments(directory: string): readonly string[] {
   const segments = directory.split("/").filter(Boolean);
 
   directorySegmentsCache.set(directory, segments);
+
+  if (directorySegmentsCache.size > DIRECTORY_SEGMENT_CACHE_LIMIT) {
+    const oldestDirectory = directorySegmentsCache.keys().next().value;
+
+    if (oldestDirectory !== undefined) {
+      directorySegmentsCache.delete(oldestDirectory);
+    }
+  }
+
   return segments;
 }
 
@@ -1126,41 +1423,163 @@ function computeQueryStrength(normalizedQuery: string): number {
 function computeGitPriorScore<T extends SearchCandidate>(
   candidate: T,
   context: SearchContext<T>,
-  ambiguity: number,
+  gate: ContextualPriorGate,
 ): number {
-  if (ambiguity <= 0) {
+  if (gate.contextualPriorScale <= 0 || gate.contextualScoreCap <= 0) {
     return 0;
   }
 
   const rawPrior = context.getGitPrior?.(candidate) ?? 0;
+  const rawScore = rawPrior > 0 ? Math.log1p(rawPrior) * GIT_PRIOR_SCORE_SCALE : 0;
 
-  return rawPrior > 0 ? Math.log1p(rawPrior) * GIT_PRIOR_SCORE_SCALE * ambiguity : 0;
+  return gateContextualScore(rawScore, gate);
 }
 
-function insertRankedCandidate<T extends SearchCandidate, U extends RankedSearchCandidate<T>>(
-  ranked: U[],
-  candidate: U,
-  limit: number,
-): void {
-  if (limit <= 0) {
+function createContextualPriorGate(
+  confidence: LexicalConfidence,
+  queryStrength: number,
+): ContextualPriorGate {
+  return {
+    contextualPriorScale: confidence.contextualPriorScale * queryStrength,
+    contextualScoreCap: confidence.contextualScoreCap * queryStrength,
+  };
+}
+
+function createLexicalConfidenceCohort(): LexicalConfidenceCohort {
+  return {
+    runnerUpScore: Number.NEGATIVE_INFINITY,
+    topScore: Number.NEGATIVE_INFINITY,
+  };
+}
+
+function recordLexicalConfidenceScore(cohort: LexicalConfidenceCohort, score: number): void {
+  if (score > cohort.topScore) {
+    cohort.runnerUpScore = cohort.topScore;
+    cohort.topScore = score;
     return;
   }
 
-  let index = ranked.length;
+  if (score > cohort.runnerUpScore) {
+    cohort.runnerUpScore = score;
+  }
+}
 
-  while (index > 0 && compareRankedSearchCandidates(candidate, ranked[index - 1]) < 0) {
-    index -= 1;
+function getLexicalConfidenceScores(cohort: LexicalConfidenceCohort): readonly number[] {
+  if (!Number.isFinite(cohort.topScore)) {
+    return [];
   }
 
-  if (index >= limit) {
-    return;
+  return Number.isFinite(cohort.runnerUpScore)
+    ? [cohort.topScore, cohort.runnerUpScore]
+    : [cohort.topScore];
+}
+
+interface RankedCandidateHeapEntry<U> {
+  ordinal: number;
+  rankedCandidate: U;
+}
+
+class BoundedRankedCandidateHeap<T extends SearchCandidate, U extends RankedSearchCandidate<T>> {
+  private readonly heap: RankedCandidateHeapEntry<U>[] = [];
+  private readonly limit: number;
+  private nextOrdinal = 0;
+
+  constructor(limit: number) {
+    this.limit = Number.isNaN(limit) ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(limit));
   }
 
-  ranked.splice(index, 0, candidate);
+  add(rankedCandidate: U): void {
+    const ordinal = this.nextOrdinal;
 
-  if (ranked.length > limit) {
-    ranked.pop();
+    this.nextOrdinal += 1;
+
+    if (this.limit <= 0) {
+      return;
+    }
+
+    if (this.heap.length < this.limit) {
+      this.heap.push({ ordinal, rankedCandidate });
+      this.siftUp(this.heap.length - 1);
+      return;
+    }
+
+    const worst = this.heap[0];
+
+    if (compareRankedCandidateToHeapEntry(rankedCandidate, ordinal, worst) >= 0) {
+      return;
+    }
+
+    worst.ordinal = ordinal;
+    worst.rankedCandidate = rankedCandidate;
+    this.siftDown(0);
   }
+
+  toSortedArray(): U[] {
+    return this.heap
+      .sort(compareRankedCandidateHeapEntries)
+      .map(({ rankedCandidate }) => rankedCandidate);
+  }
+
+  private siftDown(startIndex: number): void {
+    let index = startIndex;
+
+    while (true) {
+      const leftIndex = index * 2 + 1;
+
+      if (leftIndex >= this.heap.length) {
+        return;
+      }
+
+      const rightIndex = leftIndex + 1;
+      let worstChildIndex = leftIndex;
+
+      if (
+        rightIndex < this.heap.length &&
+        compareRankedCandidateHeapEntries(this.heap[rightIndex], this.heap[leftIndex]) > 0
+      ) {
+        worstChildIndex = rightIndex;
+      }
+
+      if (compareRankedCandidateHeapEntries(this.heap[worstChildIndex], this.heap[index]) <= 0) {
+        return;
+      }
+
+      [this.heap[index], this.heap[worstChildIndex]] = [
+        this.heap[worstChildIndex],
+        this.heap[index],
+      ];
+      index = worstChildIndex;
+    }
+  }
+
+  private siftUp(startIndex: number): void {
+    let index = startIndex;
+
+    while (index > 0) {
+      const parentIndex = Math.floor((index - 1) / 2);
+
+      if (compareRankedCandidateHeapEntries(this.heap[index], this.heap[parentIndex]) <= 0) {
+        return;
+      }
+
+      [this.heap[index], this.heap[parentIndex]] = [this.heap[parentIndex], this.heap[index]];
+      index = parentIndex;
+    }
+  }
+}
+
+function compareRankedCandidateToHeapEntry<
+  T extends SearchCandidate,
+  U extends RankedSearchCandidate<T>,
+>(candidate: U, ordinal: number, entry: RankedCandidateHeapEntry<U>): number {
+  return compareRankedSearchCandidates(candidate, entry.rankedCandidate) || ordinal - entry.ordinal;
+}
+
+function compareRankedCandidateHeapEntries<
+  T extends SearchCandidate,
+  U extends RankedSearchCandidate<T>,
+>(left: RankedCandidateHeapEntry<U>, right: RankedCandidateHeapEntry<U>): number {
+  return compareRankedCandidateToHeapEntry(left.rankedCandidate, left.ordinal, right);
 }
 
 function compareRankedSearchCandidates<
@@ -1177,13 +1596,17 @@ function compareRankedSearchCandidates<
 function computeGitPriorBreakdown<T extends SearchCandidate>(
   candidate: T,
   context: SearchContext<T>,
-  ambiguity: number,
+  gate: ContextualPriorGate,
 ): GitPriorScoreBreakdown {
-  const rawPrior = ambiguity > 0 ? (context.getGitPrior?.(candidate) ?? 0) : 0;
+  const contributorPrior = context.getContributorPrior?.(candidate) ?? 0;
+  const sessionPrior = context.getSessionPrior?.(candidate) ?? 0;
+  const rawPrior = context.getGitPrior?.(candidate) ?? contributorPrior + 1.6 * sessionPrior;
 
   return {
-    total: computeGitPriorScore(candidate, context, ambiguity),
+    total: computeGitPriorScore(candidate, context, gate),
     rawPrior,
-    ambiguity: ambiguity > 0 ? ambiguity : 0,
+    contributorPrior,
+    sessionPrior,
+    ambiguity: Math.max(0, gate.contextualPriorScale),
   };
 }

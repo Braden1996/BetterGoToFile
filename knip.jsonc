@@ -10,4 +10,5 @@
 
   // This file exists only to satisfy the test tsconfig's ambient Bun typings.
   "ignore": ["test/bun-test-env.d.ts"],
+  "ignoreBinaries": ["nvim"],
 }

@@ -1,3 +1,5 @@
+import { SearchResultPublication } from "../../core/result-publication";
+
 interface FilePickerPendingState {
   readonly currentSource: "empty" | "cache" | "live";
   readonly hasEntries: boolean;
@@ -15,27 +17,62 @@ interface FilePickerPendingState {
 
 type FilePickerLockState = Omit<FilePickerPendingState, "query" | "pickerReadiness">;
 
+interface FilePickerResultAvailability {
+  readonly hasEntries: boolean;
+  readonly isWorkspaceIndexReady: boolean;
+  readonly isIndexing: boolean;
+  readonly isRestoringSnapshot: boolean;
+}
+
 export function formatFilePickerTitle(isSearching: boolean): string {
   return isSearching ? "Better Go To File - Searching..." : "Better Go To File";
+}
+
+export { SearchResultPublication as FilePickerResultPublication };
+
+export function shouldSynchronizeFilePickerAccept(
+  publishedRevision: number | undefined,
+  currentRevision: number,
+  hasPendingSearch: boolean,
+): boolean {
+  return hasPendingSearch || publishedRevision !== currentRevision;
+}
+
+export function shouldRetryUnpublishedFilePickerRevision(
+  publishedRevision: number | undefined,
+  currentRevision: number,
+  snapshotRevision: number | undefined,
+  snapshotCanPublish: boolean | undefined,
+): boolean {
+  return (
+    publishedRevision !== currentRevision &&
+    (snapshotRevision === undefined ||
+      (snapshotRevision === currentRevision && snapshotCanPublish === false))
+  );
+}
+
+export function canPublishFilePickerResultSet(state: FilePickerResultAvailability): boolean {
+  return (
+    state.hasEntries ||
+    (state.isWorkspaceIndexReady && !state.isIndexing && !state.isRestoringSnapshot)
+  );
 }
 
 export function getPendingFilePickerItem(
   state: FilePickerPendingState,
 ): { label: string; description: string; alwaysShow: true } | undefined {
+  if (state.hasEntries) {
+    return undefined;
+  }
+
   if (!state.pickerReadiness.isReady) {
     const waitDescription = formatPendingReadinessDescription(state.pickerReadiness);
 
     return {
       label: state.query.trim() ? "Searching workspace files..." : "Loading workspace files...",
-      description: state.hasEntries
-        ? `${waitDescription} before showing cached results.`
-        : `${waitDescription}.`,
+      description: `${waitDescription}.`,
       alwaysShow: true,
     };
-  }
-
-  if (state.hasEntries) {
-    return undefined;
   }
 
   if (!state.isIndexing && !state.isRestoringSnapshot) {
@@ -91,10 +128,6 @@ function collectPendingRequirementLabels(
 
   if (!state.isGitTrackingReady) {
     pendingRequirements.push("Git status");
-  }
-
-  if (!state.isContributorRelationshipsReady) {
-    pendingRequirements.push("contributor history");
   }
 
   return pendingRequirements;

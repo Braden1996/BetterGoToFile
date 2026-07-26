@@ -13,7 +13,9 @@ import {
   type GitStateValidation,
   shouldReusePersistedGitState,
 } from "./git-tracked-index-cache";
+import { GitTrackedIndexPersistence } from "./git-tracked-index-persistence";
 import {
+  expandGitRefreshWorkspaceFolderPaths,
   mergeGitRefreshRequests,
   type GitRefreshKind,
   type GitRefreshRequest,
@@ -23,8 +25,10 @@ import {
   loadGitStatusSnapshot,
   loadTrackedPaths,
   normalizeFsPath,
-  resolveRepoRoot,
+  resolveRepoRootIfPresent,
   runGit,
+  type GitOperationOptions,
+  isGitOperationAbortError,
 } from "./git-utils";
 import { collectPackageRootDirectories } from "./package-root";
 import type { GitTrackingState } from "./git-tracking-state";
@@ -52,11 +56,12 @@ interface WorkspaceGitState {
   readonly ignoredDirectoryPrefixes?: readonly string[];
   readonly ignoredPaths?: ReadonlySet<string>;
   readonly repoRootPath?: string;
-  readonly snapshotSource?: "cache" | "live";
   readonly sessionOverlay?: GitSessionOverlay;
   readonly trackedPaths?: ReadonlySet<string>;
   readonly upstreamRef?: string;
   readonly validation?: GitStateValidation;
+  /** Restored state is retained privately for validation but must not affect ranking yet. */
+  readonly validationPending?: boolean;
 }
 
 interface ResolvedWorkspaceGitState {
@@ -93,16 +98,21 @@ interface GitTrackedIndexOptions {
 }
 
 export class GitTrackedIndex implements vscode.Disposable {
+  private readonly abortController = new AbortController();
   private readonly emitter = new vscode.EventEmitter<void>();
   private readonly states = new Map<string, WorkspaceGitState>();
   private readonly disposables: vscode.Disposable[] = [];
   private config: GitConfig;
   private refreshPromise = Promise.resolve();
-  private persistPromise = Promise.resolve();
   private pendingRefreshRequest: GitRefreshRequest | undefined;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly persistence?: GitTrackedIndexPersistence;
   private readonly log?: (message: string) => void;
   private readonly persistenceFilePath?: string;
+  private readonly readyPromise: Promise<void>;
+  private resolveReady!: () => void;
+  private isDisposed = false;
+  private isReady = false;
 
   readonly onDidChange = this.emitter.event;
 
@@ -110,14 +120,22 @@ export class GitTrackedIndex implements vscode.Disposable {
     this.config = config;
     this.log = options.log;
     this.persistenceFilePath = options.persistenceFilePath;
+    this.persistence = options.persistenceFilePath
+      ? new GitTrackedIndexPersistence(options.persistenceFilePath, { log: this.log })
+      : undefined;
+    this.readyPromise = new Promise((resolve) => {
+      this.resolveReady = resolve;
+    });
     const headWatcher = vscode.workspace.createFileSystemWatcher("**/.git/HEAD");
     const indexWatcher = vscode.workspace.createFileSystemWatcher("**/.git/index");
+    const ignoreRulesWatcher = vscode.workspace.createFileSystemWatcher("**/.gitignore");
 
     this.refreshPromise = this.initialize();
 
     this.disposables.push(
       headWatcher,
       indexWatcher,
+      ignoreRulesWatcher,
       headWatcher.onDidCreate((uri) => {
         this.debounceRefresh({
           kind: "full",
@@ -154,6 +172,24 @@ export class GitTrackedIndex implements vscode.Disposable {
           workspaceFolderPaths: collectWorkspaceFolderPaths([uri]),
         });
       }),
+      ignoreRulesWatcher.onDidCreate((uri) => {
+        this.debounceRefresh({
+          kind: "full",
+          workspaceFolderPaths: collectWorkspaceFolderPaths([uri]),
+        });
+      }),
+      ignoreRulesWatcher.onDidChange((uri) => {
+        this.debounceRefresh({
+          kind: "full",
+          workspaceFolderPaths: collectWorkspaceFolderPaths([uri]),
+        });
+      }),
+      ignoreRulesWatcher.onDidDelete((uri) => {
+        this.debounceRefresh({
+          kind: "full",
+          workspaceFolderPaths: collectWorkspaceFolderPaths([uri]),
+        });
+      }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this.scheduleRefresh({ kind: "full" });
       }),
@@ -167,37 +203,21 @@ export class GitTrackedIndex implements vscode.Disposable {
           workspaceFolderPaths: collectWorkspaceFolderPaths([document.uri]),
         });
       }),
-      vscode.workspace.onDidCreateFiles((event) => {
-        this.debounceRefresh({
-          kind: "full",
-          workspaceFolderPaths: collectWorkspaceFolderPaths(event.files),
-        });
-      }),
-      vscode.workspace.onDidDeleteFiles((event) => {
-        this.debounceRefresh({
-          kind: "full",
-          workspaceFolderPaths: collectWorkspaceFolderPaths(event.files),
-        });
-      }),
-      vscode.workspace.onDidRenameFiles((event) => {
-        this.debounceRefresh({
-          kind: "full",
-          workspaceFolderPaths: collectWorkspaceFolderPaths(
-            event.files.flatMap(({ oldUri, newUri }) => [oldUri, newUri]),
-          ),
-        });
-      }),
     );
   }
 
   async ready(): Promise<void> {
-    await this.refreshPromise;
+    await this.readyPromise;
   }
 
   getSessionState(uri: vscode.Uri): WorkspaceGitSessionState | undefined {
     const resolution = resolveUriState(this.states, uri);
 
-    if (!resolution?.state.areaMetadata || !resolution.state.sessionOverlay) {
+    if (
+      !resolution?.state.areaMetadata ||
+      !resolution.state.sessionOverlay ||
+      resolution.state.validationPending
+    ) {
       return undefined;
     }
 
@@ -208,10 +228,20 @@ export class GitTrackedIndex implements vscode.Disposable {
     };
   }
 
+  getSessionFileWeight(uri: vscode.Uri): number {
+    const resolution = resolveUriState(this.states, uri);
+
+    if (!resolution?.state.sessionOverlay || resolution.state.validationPending) {
+      return 0;
+    }
+
+    return resolution.state.sessionOverlay.fileWeights.get(resolution.repoRelativePath) ?? 0;
+  }
+
   getTrackingState(uri: vscode.Uri): GitTrackingState {
     const resolution = resolveUriState(this.states, uri);
 
-    if (!resolution?.state.trackedPaths) {
+    if (!resolution?.state.trackedPaths || resolution.state.validationPending) {
       return "unknown";
     }
 
@@ -235,18 +265,46 @@ export class GitTrackedIndex implements vscode.Disposable {
     this.config = config;
   }
 
+  requestFullRefresh(): void {
+    this.debounceRefresh({ kind: "full" });
+  }
+
+  requestOverlayRefresh(): void {
+    this.debounceRefresh({ kind: "overlay" });
+  }
+
+  async flush(): Promise<void> {
+    while (true) {
+      this.flushPendingRefresh();
+      const activeRefresh = this.refreshPromise;
+
+      await activeRefresh;
+
+      if (activeRefresh === this.refreshPromise && !this.pendingRefreshRequest) {
+        break;
+      }
+    }
+
+    await this.persistence?.flush();
+  }
+
   dispose(): void {
+    this.isDisposed = true;
+    this.abortController.abort();
+    this.markReady();
+
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
     }
 
-    void this.persistPromise;
+    this.pendingRefreshRequest = undefined;
 
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
 
+    this.persistence?.dispose();
     this.emitter.dispose();
   }
 
@@ -254,15 +312,36 @@ export class GitTrackedIndex implements vscode.Disposable {
     const restoredSnapshot = await this.restoreSnapshotFromCache();
 
     if (restoredSnapshot) {
-      this.emitter.fire();
+      this.log?.("Validating restored Git state before exposing cached classifications.");
     }
 
-    await this.refresh({
-      kind: restoredSnapshot ? "overlay" : "full",
-    });
+    try {
+      await this.refresh({
+        kind: restoredSnapshot ? "overlay" : "full",
+      });
+    } catch (error) {
+      if (!isGitOperationAbortError(error)) {
+        this.log?.(`Failed to initialize Git state: ${toErrorMessage(error)}`);
+      }
+    } finally {
+      this.markReady();
+    }
+  }
+
+  private markReady(): void {
+    if (this.isReady) {
+      return;
+    }
+
+    this.isReady = true;
+    this.resolveReady();
   }
 
   private debounceRefresh(request: GitRefreshRequest): void {
+    if (this.isDisposed) {
+      return;
+    }
+
     this.pendingRefreshRequest = mergeGitRefreshRequests(this.pendingRefreshRequest, request);
 
     if (this.refreshTimer) {
@@ -281,15 +360,46 @@ export class GitTrackedIndex implements vscode.Disposable {
     }, this.config.refreshDebounceMs);
   }
 
+  private flushPendingRefresh(): void {
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
+
+    const pendingRequest = this.pendingRefreshRequest;
+
+    this.pendingRefreshRequest = undefined;
+
+    if (pendingRequest) {
+      this.scheduleRefresh(pendingRequest);
+    }
+  }
+
   private scheduleRefresh(request: GitRefreshRequest): void {
-    this.refreshPromise = this.refreshPromise.then(() => this.refresh(request));
+    if (this.isDisposed) {
+      return;
+    }
+
+    const refresh = (): Promise<void> => this.refresh(request);
+
+    this.refreshPromise = this.refreshPromise.then(refresh, refresh);
   }
 
   private async refresh(request: GitRefreshRequest): Promise<void> {
     const folders = vscode.workspace.workspaceFolders ?? [];
-    const targetFolders = selectRefreshFolders(folders, request.workspaceFolderPaths);
+    const expandedWorkspaceFolderPaths = expandGitRefreshWorkspaceFolderPaths(
+      folders.map((folder) => folder.uri.fsPath),
+      request.workspaceFolderPaths,
+      new Map(
+        [...this.states].map(([workspaceFolderPath, state]) => [
+          workspaceFolderPath,
+          state.repoRootPath,
+        ]),
+      ),
+    );
+    const targetFolders = selectRefreshFolders(folders, expandedWorkspaceFolderPaths);
     const nextStates =
-      request.workspaceFolderPaths === undefined
+      expandedWorkspaceFolderPaths === undefined
         ? new Map<string, WorkspaceGitState>()
         : new Map(this.states);
     const refreshedStates = await loadWorkspaceGitStates(
@@ -297,12 +407,17 @@ export class GitTrackedIndex implements vscode.Disposable {
       request.kind,
       this.states,
       this.log,
+      { signal: this.abortController.signal },
     );
 
-    if (request.workspaceFolderPaths === undefined) {
+    if (this.isDisposed) {
+      return;
+    }
+
+    if (expandedWorkspaceFolderPaths === undefined) {
       nextStates.clear();
     } else {
-      for (const folderPath of request.workspaceFolderPaths) {
+      for (const folderPath of expandedWorkspaceFolderPaths) {
         if (!folders.some((folder) => folder.uri.fsPath === folderPath)) {
           nextStates.delete(folderPath);
         }
@@ -313,13 +428,18 @@ export class GitTrackedIndex implements vscode.Disposable {
       nextStates.set(folderPath, state);
     }
 
+    const shouldPersist =
+      request.kind === "full" || hasPersistableGitBaseChanges(this.states, nextStates);
+
     this.states.clear();
 
     for (const [folderPath, state] of nextStates.entries()) {
       this.states.set(folderPath, state);
     }
 
-    this.schedulePersist();
+    if (shouldPersist) {
+      this.schedulePersist();
+    }
     this.emitter.fire();
   }
 
@@ -334,6 +454,10 @@ export class GitTrackedIndex implements vscode.Disposable {
       ) as PersistedGitTrackedIndexSnapshot;
 
       if (snapshot.version !== GIT_TRACKED_INDEX_CACHE_VERSION) {
+        return false;
+      }
+
+      if (this.isDisposed) {
         return false;
       }
 
@@ -377,17 +501,10 @@ export class GitTrackedIndex implements vscode.Disposable {
   }
 
   private schedulePersist(): void {
-    this.persistPromise = this.persistPromise.then(
-      () => this.persistSnapshotToCache(),
-      () => this.persistSnapshotToCache(),
-    );
+    this.persistence?.schedulePersist(() => this.createPersistedSnapshotContents());
   }
 
-  private async persistSnapshotToCache(): Promise<void> {
-    if (!this.persistenceFilePath) {
-      return;
-    }
-
+  private createPersistedSnapshotContents(): string {
     const workspaceStates = [...this.states.entries()].flatMap(([workspaceFolderPath, state]) => {
       const persistedState = toPersistedWorkspaceGitState(state);
 
@@ -397,12 +514,33 @@ export class GitTrackedIndex implements vscode.Disposable {
       version: GIT_TRACKED_INDEX_CACHE_VERSION,
       workspaceStates,
     };
-    const temporaryFilePath = `${this.persistenceFilePath}.${process.pid}.${Date.now()}.tmp`;
 
-    await fs.mkdir(path.dirname(this.persistenceFilePath), { recursive: true });
-    await fs.writeFile(temporaryFilePath, JSON.stringify(snapshot), "utf8");
-    await fs.rename(temporaryFilePath, this.persistenceFilePath);
+    return JSON.stringify(snapshot);
   }
+}
+
+function hasPersistableGitBaseChanges(
+  previousStates: ReadonlyMap<string, WorkspaceGitState>,
+  nextStates: ReadonlyMap<string, WorkspaceGitState>,
+): boolean {
+  if (previousStates.size !== nextStates.size) {
+    return true;
+  }
+
+  for (const [workspaceFolderPath, nextState] of nextStates) {
+    const previousState = previousStates.get(workspaceFolderPath);
+
+    if (
+      !previousState ||
+      previousState.repoRootPath !== nextState.repoRootPath ||
+      previousState.trackedPaths !== nextState.trackedPaths ||
+      previousState.areaMetadata !== nextState.areaMetadata
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function scoreGitSessionOverlay(
@@ -427,12 +565,27 @@ async function loadWorkspaceGitStates(
   kind: GitRefreshKind,
   previousStates: ReadonlyMap<string, WorkspaceGitState>,
   log?: (message: string) => void,
+  gitOptions: GitOperationOptions = {},
 ): Promise<ReadonlyMap<string, WorkspaceGitState>> {
   const states = new Map<string, WorkspaceGitState>();
   const resolvedFolders = await Promise.all(
-    folders.map((folder) =>
-      resolveWorkspaceFolderRepoRoot(folder, kind === "overlay" ? previousStates : undefined),
-    ),
+    folders.map(async (folder) => {
+      try {
+        return await resolveWorkspaceFolderRepoRoot(
+          folder,
+          previousStates,
+          kind === "overlay",
+          gitOptions,
+        );
+      } catch (error) {
+        if (isGitOperationAbortError(error)) {
+          throw error;
+        }
+
+        log?.(`Failed to resolve Git repository for ${folder.name}: ${toErrorMessage(error)}`);
+        return { folder };
+      }
+    }),
   );
   const folderNamesByRepoRoot = new Map<string, string[]>();
   const previousStateByRepoRoot = new Map<string, WorkspaceGitState>();
@@ -466,6 +619,7 @@ async function loadWorkspaceGitStates(
             previousStateByRepoRoot.get(repoRootPath),
             folderNames,
             log,
+            gitOptions,
           ),
         ] as const,
     ),
@@ -489,6 +643,8 @@ async function loadWorkspaceGitStates(
 async function resolveWorkspaceFolderRepoRoot(
   folder: vscode.WorkspaceFolder,
   previousStates?: ReadonlyMap<string, WorkspaceGitState>,
+  preferCachedRoot = false,
+  gitOptions: GitOperationOptions = {},
 ): Promise<{ readonly folder: vscode.WorkspaceFolder; readonly repoRootPath?: string }> {
   if (folder.uri.scheme !== "file") {
     return { folder };
@@ -496,7 +652,7 @@ async function resolveWorkspaceFolderRepoRoot(
 
   const cachedRepoRootPath = previousStates?.get(folder.uri.fsPath)?.repoRootPath;
 
-  if (cachedRepoRootPath) {
+  if (cachedRepoRootPath && preferCachedRoot) {
     return {
       folder,
       repoRootPath: cachedRepoRootPath,
@@ -506,10 +662,21 @@ async function resolveWorkspaceFolderRepoRoot(
   try {
     return {
       folder,
-      repoRootPath: await resolveRepoRoot(folder.uri.fsPath),
+      repoRootPath: await resolveRepoRootIfPresent(folder.uri.fsPath, gitOptions),
     };
-  } catch {
-    return { folder };
+  } catch (error) {
+    if (isGitOperationAbortError(error)) {
+      throw error;
+    }
+
+    if (cachedRepoRootPath) {
+      return {
+        folder,
+        repoRootPath: cachedRepoRootPath,
+      };
+    }
+
+    throw error;
   }
 }
 
@@ -519,30 +686,26 @@ async function loadRepoGitState(
   previousState: WorkspaceGitState | undefined,
   folderNames: readonly string[],
   log?: (message: string) => void,
+  gitOptions: GitOperationOptions = {},
 ): Promise<WorkspaceGitState> {
   try {
     const canUseOverlayBase =
       kind === "overlay" && isOverlayCapableWorkspaceGitState(previousState, repoRootPath);
     const preloadedStatusSnapshot = canUseOverlayBase
-      ? await loadGitStatusSnapshot(repoRootPath)
+      ? await loadGitStatusSnapshot(repoRootPath, [], gitOptions)
       : undefined;
 
     if (canUseOverlayBase && preloadedStatusSnapshot) {
       const currentValidation: GitStateValidation = {
         headCommit: preloadedStatusSnapshot.headCommit,
-        indexStamp:
-          previousState.snapshotSource === "cache"
-            ? await loadGitIndexStamp(repoRootPath)
-            : previousState.validation?.indexStamp,
+        indexStamp: await loadGitIndexStamp(repoRootPath, gitOptions),
       };
 
-      if (
-        previousState.snapshotSource !== "cache" ||
-        shouldReusePersistedGitState(previousState.validation, currentValidation)
-      ) {
+      if (shouldReusePersistedGitState(previousState.validation, currentValidation)) {
         const branchPaths = await loadBranchUniquePaths(
           repoRootPath,
           preloadedStatusSnapshot.upstreamRef,
+          gitOptions,
         );
         const sessionOverlay = createSessionOverlay(
           preloadedStatusSnapshot.stagedPaths,
@@ -560,20 +723,21 @@ async function loadRepoGitState(
           ignoredDirectoryPrefixes: preloadedStatusSnapshot.ignoredDirectoryPrefixes,
           repoRootPath,
           sessionOverlay,
-          snapshotSource: "live",
           upstreamRef: preloadedStatusSnapshot.upstreamRef,
           validation: currentValidation,
+          validationPending: false,
         };
       }
 
-      log?.(`Cached Git state invalidated for ${folderNames.join(", ")}; reloading tracked files.`);
+      log?.(`Git base changed for ${folderNames.join(", ")}; reloading tracked files.`);
     }
 
-    const statusSnapshot = preloadedStatusSnapshot ?? (await loadGitStatusSnapshot(repoRootPath));
+    const statusSnapshot =
+      preloadedStatusSnapshot ?? (await loadGitStatusSnapshot(repoRootPath, [], gitOptions));
     const [trackedPaths, branchPaths, indexStamp] = await Promise.all([
-      loadTrackedPaths(repoRootPath),
-      loadBranchUniquePaths(repoRootPath, statusSnapshot.upstreamRef),
-      loadGitIndexStamp(repoRootPath),
+      loadTrackedPaths(repoRootPath, gitOptions),
+      loadBranchUniquePaths(repoRootPath, statusSnapshot.upstreamRef, gitOptions),
+      loadGitIndexStamp(repoRootPath, gitOptions),
     ]);
     const packageRootDirectories = collectPackageRootDirectories([...trackedPaths]);
     const areaMetadata = buildAreaMetadata([...trackedPaths], packageRootDirectories);
@@ -592,7 +756,6 @@ async function loadRepoGitState(
       ignoredPaths: statusSnapshot.ignoredPaths,
       ignoredDirectoryPrefixes: statusSnapshot.ignoredDirectoryPrefixes,
       repoRootPath,
-      snapshotSource: "live",
       sessionOverlay,
       trackedPaths,
       upstreamRef: statusSnapshot.upstreamRef,
@@ -601,8 +764,13 @@ async function loadRepoGitState(
         indexStamp,
       },
     };
-  } catch {
-    return {};
+  } catch (error) {
+    if (isGitOperationAbortError(error)) {
+      return previousState ?? {};
+    }
+
+    log?.(`Failed to refresh Git state for ${folderNames.join(", ")}: ${toErrorMessage(error)}`);
+    return previousState ?? {};
   }
 }
 
@@ -678,7 +846,6 @@ function restoreWorkspaceGitState(
     ignoredDirectoryPrefixes: persistedState.ignoredDirectoryPrefixes,
     ignoredPaths: new Set(persistedState.ignoredPaths),
     repoRootPath: persistedState.repoRootPath,
-    snapshotSource: "cache",
     sessionOverlay: {
       areaWeights: new Map(persistedState.sessionOverlay.areaWeights),
       fileWeights: new Map(persistedState.sessionOverlay.fileWeights),
@@ -686,6 +853,7 @@ function restoreWorkspaceGitState(
     trackedPaths: new Set(persistedState.trackedPaths),
     upstreamRef: persistedState.upstreamRef,
     validation: persistedState.validation,
+    validationPending: true,
   };
 }
 
@@ -726,6 +894,7 @@ function createSessionOverlay(
 async function loadBranchUniquePaths(
   repoRootPath: string,
   upstreamRef: string | undefined,
+  gitOptions: GitOperationOptions = {},
 ): Promise<readonly string[]> {
   if (!upstreamRef) {
     return [];
@@ -733,16 +902,17 @@ async function loadBranchUniquePaths(
 
   try {
     return loadNulSeparatedPaths(
-      await runGit(repoRootPath, [
-        "diff",
-        "--name-only",
-        "-z",
-        "-M",
-        `${upstreamRef}...HEAD`,
-        "--",
-      ]),
+      await runGit(
+        repoRootPath,
+        ["diff", "--name-only", "-z", "-M", `${upstreamRef}...HEAD`, "--"],
+        gitOptions,
+      ),
     );
-  } catch {
+  } catch (error) {
+    if (isGitOperationAbortError(error)) {
+      throw error;
+    }
+
     return [];
   }
 }

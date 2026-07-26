@@ -1,19 +1,17 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
+import type { SearchFile } from "../core/search-file";
+import {
+  createBasenameAcronym,
+  createLetterPresenceMask,
+  stripFinalExtension,
+  stripModuleRoleSuffix,
+} from "../search/lexical-path-features";
 import { createWorkspacePathIdentity, normalizeDirectory } from "./workspace-path";
 
-export interface FileEntry {
+/** VS Code host projection of the editor-neutral search file. */
+export interface FileEntry extends SearchFile {
   readonly uri: vscode.Uri;
-  readonly basename: string;
-  readonly relativePath: string;
-  readonly identityPath: string;
-  readonly directory: string;
-  readonly packageRoot?: string;
-  readonly packageRootIdentity?: string;
-  readonly workspaceFolderPath?: string;
-  readonly workspaceFolderName?: string;
-  readonly searchBasename: string;
-  readonly searchPath: string;
 }
 
 interface CreateFileEntryOptions {
@@ -27,6 +25,9 @@ interface CreateFileEntryOptions {
 
 export function createFileEntry(options: CreateFileEntryOptions): FileEntry {
   const basename = path.posix.basename(options.relativePath);
+  const searchBasename = basename.toLowerCase();
+  const searchPath = options.relativePath.toLowerCase();
+  const searchFilenameStem = stripFinalExtension(searchBasename);
   const directory = normalizeDirectory(path.posix.dirname(options.relativePath));
   const identityPath = createWorkspacePathIdentity(
     options.relativePath,
@@ -52,8 +53,12 @@ export function createFileEntry(options: CreateFileEntryOptions): FileEntry {
     packageRootIdentity,
     workspaceFolderPath: options.workspaceFolderPath,
     workspaceFolderName: options.workspaceFolderName,
-    searchBasename: basename.toLowerCase(),
-    searchPath: options.relativePath.toLowerCase(),
+    searchBasename,
+    searchBasenameAcronym: createBasenameAcronym(basename),
+    searchFilenameStem,
+    searchModuleStem: stripModuleRoleSuffix(searchFilenameStem),
+    searchLetterMask: createLetterPresenceMask(searchPath),
+    searchPath,
   };
 }
 

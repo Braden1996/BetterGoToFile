@@ -1,12 +1,14 @@
 import * as vscode from "vscode";
 import type { FileEntry } from "../workspace";
+import { createFontIconDataUri } from "./font-icon-renderer";
+import { loadIconThemeFonts, type LoadedIconFontSet } from "./icon-font-loader";
 import { findIconThemeContribution, resolveIconThemeUri } from "./icon-theme-discovery";
 import {
   isDefined,
   normalizeOptionalString,
   parseIconTheme,
   readAssociationMap,
-  readIconDefinitionPaths,
+  readIconDefinitions,
   readThemeOverride,
 } from "./icon-theme-parser";
 import { resolveThemeIconMatch } from "./icon-matcher";
@@ -18,9 +20,37 @@ import {
   toGitignoredInlineIconPath,
   toInlineIconPath,
 } from "./icon-uri";
-import type { FileIconResolver, IconThemeData, IconThemeOverride, InlineIconPath } from "./types";
+import type {
+  FileIconResolver,
+  IconDefinition,
+  IconThemeData,
+  IconThemeOverride,
+  InlineIconPath,
+} from "./types";
+
+interface CachedFileIconResolver {
+  readonly key: string;
+  readonly promise: Promise<FileIconResolver | undefined>;
+}
+
+let cachedFileIconResolver: CachedFileIconResolver | undefined;
 
 export async function loadFileIconResolver(
+  log?: (message: string) => void,
+): Promise<FileIconResolver | undefined> {
+  const key = createFileIconResolverCacheKey();
+
+  if (cachedFileIconResolver?.key === key) {
+    return cachedFileIconResolver.promise;
+  }
+
+  const promise = loadFileIconResolverUncached(log);
+  cachedFileIconResolver = { key, promise };
+
+  return promise;
+}
+
+async function loadFileIconResolverUncached(
   log?: (message: string) => void,
 ): Promise<FileIconResolver | undefined> {
   let themeId: string | undefined;
@@ -58,10 +88,25 @@ export async function loadFileIconResolver(
       return undefined;
     }
 
+    const iconDefinitions = readIconDefinitions(parsedTheme.iconDefinitions);
+    let iconFonts: LoadedIconFontSet = { byId: new Map() };
+
+    if (hasFontIconDefinitions(iconDefinitions)) {
+      try {
+        iconFonts = await loadIconThemeFonts(themeUri, parsedTheme.fonts, log);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+
+        log?.(`Could not initialize icon-font support: ${message}`);
+      }
+    }
+
     log?.(`Loaded icon theme '${themeId}' successfully.`);
     return new ConfiguredFileIconResolver(
       themeUri,
       parsedTheme,
+      iconDefinitions,
+      iconFonts,
       vscode.window.activeColorTheme.kind,
       loadLanguageAssociationResolver(log),
     );
@@ -73,9 +118,17 @@ export async function loadFileIconResolver(
   }
 }
 
+function createFileIconResolverCacheKey(): string {
+  const workbenchConfig = vscode.workspace.getConfiguration("workbench");
+  const fileConfig = vscode.workspace.getConfiguration("files");
+  const themeId = workbenchConfig.get<string>("iconTheme") ?? "";
+  const associations = fileConfig.get<Record<string, string>>("associations") ?? {};
+
+  return `${themeId}\0${vscode.window.activeColorTheme.kind}\0${JSON.stringify(associations)}`;
+}
+
 class ConfiguredFileIconResolver implements FileIconResolver {
   private readonly defaultFileIconId?: string;
-  private readonly iconDefinitionPaths: ReadonlyMap<string, string>;
   private readonly fileExtensions: ReadonlyMap<string, string>;
   private readonly fileNames: ReadonlyMap<string, string>;
   private readonly languageIds: ReadonlyMap<string, string>;
@@ -87,11 +140,12 @@ class ConfiguredFileIconResolver implements FileIconResolver {
   constructor(
     private readonly themeUri: vscode.Uri,
     themeData: IconThemeData,
+    private readonly iconDefinitions: ReadonlyMap<string, IconDefinition>,
+    private readonly iconFonts: LoadedIconFontSet,
     private readonly colorThemeKind: vscode.ColorThemeKind,
     private readonly languageAssociationResolver: LanguageAssociationResolver,
   ) {
     this.defaultFileIconId = normalizeOptionalString(themeData.file);
-    this.iconDefinitionPaths = readIconDefinitionPaths(themeData.iconDefinitions);
     this.fileExtensions = readAssociationMap(themeData.fileExtensions);
     this.fileNames = readAssociationMap(themeData.fileNames);
     this.languageIds = readAssociationMap(themeData.languageIds);
@@ -126,7 +180,7 @@ class ConfiguredFileIconResolver implements FileIconResolver {
       return `${entry.relativePath}: no icon match, falling back`;
     }
 
-    const iconDefinitionPath = this.iconDefinitionPaths.get(match.iconId);
+    const iconDefinition = this.iconDefinitions.get(match.iconId);
     const iconPath = this.getIconPath(match.iconId);
 
     return [
@@ -134,7 +188,7 @@ class ConfiguredFileIconResolver implements FileIconResolver {
       `iconId=${match.iconId}`,
       `source=${match.source}`,
       ...(match.languageId ? [`languageId=${match.languageId}`] : []),
-      `definition=${iconDefinitionPath ?? "<missing>"}`,
+      `definition=${describeIconDefinition(iconDefinition)}`,
       `customIcon=${iconPath ? "yes" : "no"}`,
     ].join(", ");
   }
@@ -157,7 +211,7 @@ class ConfiguredFileIconResolver implements FileIconResolver {
       this.colorThemeKind === vscode.ColorThemeKind.HighContrast ||
       this.colorThemeKind === vscode.ColorThemeKind.HighContrastLight
     ) {
-      return [this.highContrastOverride, this.lightOverride].filter(isDefined);
+      return [this.highContrastOverride].filter(isDefined);
     }
 
     if (this.colorThemeKind === vscode.ColorThemeKind.Light) {
@@ -174,19 +228,46 @@ class ConfiguredFileIconResolver implements FileIconResolver {
       return cachedIconPath ?? undefined;
     }
 
-    const iconDefinitionPath = this.iconDefinitionPaths.get(iconId);
+    const iconDefinition = this.iconDefinitions.get(iconId);
 
-    if (!iconDefinitionPath) {
+    if (!iconDefinition) {
       this.iconPathCache.set(iconId, null);
       return undefined;
     }
 
-    const iconUri = resolveRelativeUriFromFile(this.themeUri, iconDefinitionPath);
-    const iconPath = toInlineIconPath(iconUri);
+    const iconPath = this.createIconPath(iconDefinition);
 
     this.iconPathCache.set(iconId, iconPath ?? null);
 
     return iconPath;
+  }
+
+  private createIconPath(iconDefinition: IconDefinition): InlineIconPath | undefined {
+    if (iconDefinition.iconPath) {
+      const iconUri = resolveRelativeUriFromFile(this.themeUri, iconDefinition.iconPath);
+
+      return toInlineIconPath(iconUri);
+    }
+
+    if (!iconDefinition.fontCharacter) {
+      return undefined;
+    }
+
+    const fontId = iconDefinition.fontId ?? this.iconFonts.defaultId;
+    const loadedFont = fontId ? this.iconFonts.byId.get(fontId) : undefined;
+
+    if (!loadedFont) {
+      return undefined;
+    }
+
+    const dataUri = createFontIconDataUri(
+      loadedFont,
+      iconDefinition.fontCharacter,
+      iconDefinition.fontColor,
+      iconDefinition.fontSize,
+    );
+
+    return dataUri ? toInlineIconPath(vscode.Uri.parse(dataUri)) : undefined;
   }
 
   private getGitignoredIconPath(iconId: string): InlineIconPath {
@@ -201,4 +282,26 @@ class ConfiguredFileIconResolver implements FileIconResolver {
 
     return iconPath;
   }
+}
+
+function describeIconDefinition(definition: IconDefinition | undefined): string {
+  if (definition?.iconPath) {
+    return definition.iconPath;
+  }
+
+  if (definition?.fontCharacter) {
+    return `font:${definition.fontId ?? "<default>"}/${definition.fontCharacter.codePointAt(0)?.toString(16) ?? "?"}`;
+  }
+
+  return "<missing>";
+}
+
+function hasFontIconDefinitions(definitions: ReadonlyMap<string, IconDefinition>): boolean {
+  for (const definition of definitions.values()) {
+    if (definition.fontCharacter) {
+      return true;
+    }
+  }
+
+  return false;
 }

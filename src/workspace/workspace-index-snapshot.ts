@@ -1,7 +1,6 @@
 import * as vscode from "vscode";
 import { createFileEntry, type FileEntry } from "./file-entry";
 import { isPackageManifestPath } from "./package-root";
-import { toRelativeWorkspacePath } from "./workspace-path";
 
 const FNV_OFFSET_BASIS = 0xcbf29ce484222325n;
 const FNV_PRIME = 0x100000001b3n;
@@ -171,14 +170,33 @@ export function replaceIndexedDirectory(
   return replaceIndexedDirectorySegments(root, segments, nextDirectory);
 }
 
+export function removeIndexedDirectories(
+  root: IndexedDirectoryNode,
+  relativeDirectories: readonly string[],
+): IndexedDirectoryNode {
+  let nextRoot = root;
+
+  for (const relativeDirectory of relativeDirectories) {
+    nextRoot = replaceIndexedDirectory(nextRoot, relativeDirectory, undefined);
+  }
+
+  return nextRoot;
+}
+
 export function collectIndexedFileEntries(
   snapshots: readonly WorkspaceFolderIndexSnapshot[],
   isMultiRoot: boolean,
 ): readonly FileEntry[] {
   const entries: FileEntry[] = [];
+  const seenUris = new Set<string>();
+  const orderedSnapshots = isMultiRoot
+    ? [...snapshots].sort(
+        (left, right) => right.workspaceFolderPath.length - left.workspaceFolderPath.length,
+      )
+    : snapshots;
 
-  for (const snapshot of snapshots) {
-    collectDirectoryEntries(snapshot, snapshot.root, undefined, entries, isMultiRoot);
+  for (const snapshot of orderedSnapshots) {
+    collectDirectoryEntries(snapshot, snapshot.root, undefined, entries, seenUris, isMultiRoot);
   }
 
   return entries;
@@ -197,22 +215,25 @@ function collectDirectoryEntries(
   directory: IndexedDirectoryNode,
   currentPackageRoot: IndexedDirectoryNode | undefined,
   entries: FileEntry[],
+  seenUris: Set<string>,
   isMultiRoot: boolean,
 ): void {
   const nextPackageRoot = directory.hasPackageManifest ? directory : currentPackageRoot;
-  const packageRoot = nextPackageRoot ? toRelativeWorkspacePath(nextPackageRoot.uri) : undefined;
+  const packageRoot = nextPackageRoot?.relativePath || undefined;
 
   for (const file of directory.files.values()) {
-    const relativePath = toRelativeWorkspacePath(file.uri);
+    const uriKey = file.uri.toString();
 
-    if (!relativePath) {
+    if (seenUris.has(uriKey)) {
       continue;
     }
+
+    seenUris.add(uriKey);
 
     entries.push(
       createFileEntry({
         uri: file.uri,
-        relativePath,
+        relativePath: file.relativePath,
         packageRoot,
         workspaceFolderPath: snapshot.workspaceFolderPath,
         workspaceFolderName: isMultiRoot ? snapshot.workspaceFolderName : undefined,
@@ -222,7 +243,7 @@ function collectDirectoryEntries(
   }
 
   for (const child of directory.directories.values()) {
-    collectDirectoryEntries(snapshot, child, nextPackageRoot, entries, isMultiRoot);
+    collectDirectoryEntries(snapshot, child, nextPackageRoot, entries, seenUris, isMultiRoot);
   }
 }
 

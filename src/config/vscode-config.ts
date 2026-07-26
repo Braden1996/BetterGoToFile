@@ -99,6 +99,12 @@ function readBetterGoToFileConfig(): BetterGoToFileConfig {
     git: {
       refreshDebounceMs: defaults.git.refreshDebounceMs,
     },
+    contributorRelationships: {
+      backgroundRefresh: configuration.get<boolean>(
+        "contributorRelationships.backgroundRefresh",
+        defaults.contributorRelationships.backgroundRefresh,
+      ),
+    },
     ranking: scoringValues.ranking,
     diagnostics: defaults.diagnostics,
   };

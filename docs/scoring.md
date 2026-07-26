@@ -1,312 +1,431 @@
-# Scoring and Architecture
+# Search ranking
 
-This document is the technical deep dive behind Better Go To File. If you just want to install and use the extension, start with the [README](../README.md).
+This document describes the production search pipeline shared by the VS Code/Cursor extension and
+the Neovim sidecar. For installation and everyday use, start with the
+[project README](../README.md). For settings and preset values, see
+[Configuration](configuration.md).
 
-## Search Pipeline
+## Design goals
 
-### Overview
+The ranker is built around four constraints:
 
-1. Build a candidate list from workspace files.
-2. Infer package roots from directories that contain `package.json` or `project.json`.
-3. Normalize the query to lowercase tokens split on whitespace.
-4. Run a lexical pass. Every token must match each candidate somewhere, or the candidate is dropped.
-5. For empty input, rank on frecency alone. For non-empty input, add context scores from frecency, active file/package proximity, open tabs, and Git tracked state.
-6. Add Git priors from contributor history and current worktree activity, using scope-bounded ancestor propagation that is diluted by subtree size and contributor frequency.
-7. Sort by total score, then lexical score, then path/name tiebreakers.
+1. **Recall before speed shortcuts.** A fast rejection must never remove a file that the full
+   matcher could accept.
+2. **Explicit text before inferred context.** A decisive lexical winner must remain protected from
+   an unusually large repository prior.
+3. **Bounded work on every keypress.** Index-time features, prefix reuse, early exits, and top-K
+   selection keep the typing path small.
+4. **Deterministic output.** Equal scores use stable filename, path, identity, and original-order
+   tie breakers.
+
+Result publication is a separate adapter responsibility. The ranker returns detached arrays; the
+VS Code picker, protocol server, and Neovim picker each enforce the one-publication rule described
+in [Cross-editor architecture](editor-architecture.md).
+
+## Pipeline
 
 ```mermaid
 flowchart TD
-    A[Scan workspace files] --> B[Create candidates]
-    B --> C[Infer package-root scopes]
-    Q[Normalize query into tokens] --> D[Lexical pass]
-    C --> D
-    D --> E[Context pass]
-    F[Frecency, active file, open tabs, tracked or ignored state] --> E
-    D --> G[Git prior pass]
-    H[Contributor history and worktree session overlay] --> I[Build scoped area vectors]
-    J[Full in-scope ancestor chain with subtree dilution and rarity weighting] --> I
-    I --> G
-    D --> K[Combine scores]
-    E --> K
-    G --> K
-    K --> L[Sort and return top matches]
+    A["Immutable file catalog"] --> B["Reuse safe prefix candidate pool"]
+    Q["Normalize current query"] --> B
+    B --> C["Letter-mask rejection"]
+    C --> D["Lexical token scoring"]
+    D --> E["Context scoring"]
+    D --> F["Measure top lexical confidence"]
+    F --> G["Scale and cap repository priors"]
+    E --> H["Bounded top-K heap"]
+    G --> H
+    H --> I["Detached ranked and matched arrays"]
 ```
 
-## Candidate Index
+For one non-empty query:
 
-- Scan workspace folders using `betterGoToFile.workspaceIndex.fileGlob`. The default is `**/*`.
-- Respect `betterGoToFile.workspaceIndex.maxFileCount` when it is set above `0`.
-- Exclude configured directory names such as `.git`, `node_modules`, `dist`, `out`, `.next`, `.nx`, `.turbo`, and `coverage`.
-- Prefer a Git-backed file listing when the workspace folder is inside a repository. Filesystem scans skip symbolic links, and Git-backed scans exclude tracked symbolic-link entries.
-- Store each candidate as:
-  - `basename`
-  - `relativePath`
-  - `directory`
-  - `packageRoot`
-  - lowercase search fields for basename and full path
-- Resolve `packageRoot` as the nearest ancestor directory containing `package.json` or `project.json`.
+1. normalize the query;
+2. choose the narrowest safe cached prefix pool;
+3. reject candidates that cannot contain all query letters;
+4. require every token to match;
+5. score lexical structure;
+6. add local editor context and query-learning scores;
+7. estimate whether the top lexical results are genuinely ambiguous;
+8. add confidence-gated contributor/worktree priors when the adapter supplies them;
+9. retain only the bounded visible top-K while still returning the complete lexical match set for
+   future prefix reuse.
 
-This means a file like `packages/runtimes/mobile-app/src/button.tsx` carries both its full path and the nearest package root `packages/runtimes/mobile-app`. That package root also acts as the Git area boundary: area propagation stays inside the package and never keeps walking up toward repo-wide ancestors.
+The empty query skips lexical work and ranks the browse view by frecency.
 
-## Query Processing
+## Index-time candidate features
 
-- Trim the query.
-- Lowercase it.
-- Split on whitespace into tokens.
-- Use AND semantics: every token must match the candidate somewhere.
-- If the query is empty, skip the lexical pass and rank on frecency only.
-- For queries shorter than 3 non-space characters, taper non-frecency reranking signals in linearly until they reach full strength.
+Each candidate carries its immutable display identity plus fields reused on every input:
 
-## Lexical Scoring
+- basename and relative path;
+- directory;
+- nearest package root from `package.json` or `project.json`;
+- workspace-root identity for multi-root separation;
+- lowercase basename and path;
+- final-extension-free filename stem;
+- module-family stem with conventional role suffixes removed;
+- basename acronym;
+- a 26-bit ASCII-letter presence mask.
 
-For each token, the scorer stops at the first matching category in this order:
+Module-family suffixes currently include:
 
-| Order | Match type                              | Notes                                                               |
-| ----- | --------------------------------------- | ------------------------------------------------------------------- |
-| 1     | Basename exact                          | `button.tsx` matches `button.tsx`                                   |
-| 2     | Full path exact                         | `src/button.tsx` matches the whole relative path                    |
-| 3     | Full path prefix                        | Only used when the token contains a path separator                  |
-| 4     | Basename prefix                         | `button` matches `button-grid.component.tsx`                        |
-| 5     | Basename boundary                       | Match starts at a boundary such as `-`, `_`, `.`, `/`, or camelCase |
-| 6     | Basename substring                      | Lower-value basename containment                                    |
-| 7     | Package exact/prefix/boundary/substring | Uses the basename of the nearest package root                       |
-| 8     | Full path boundary                      | Boundary match anywhere in the path                                 |
-| 9     | Full path substring                     | Lower-value path containment                                        |
-| 10    | Basename fuzzy                          | Ordered character match on basename                                 |
-| 11    | Package fuzzy                           | Ordered character match on package basename                         |
-| 12    | Full path fuzzy                         | Ordered character match on full path                                |
+- `.test`, `.tests`;
+- `.spec`, `.specs`;
+- `.story`, `.stories`;
+- `.d`;
+- `.gen`, `.generated`.
 
-Important details:
+For example, `queryCompiler.test.ts` has:
 
-- Boundary means start-of-string, after `/`, `\`, `-`, `_`, `.`, space, or a camelCase transition.
-- Package matching uses the package directory name, not the entire package path. For `packages/runtimes/mobile-app`, the package match target is `mobile-app`.
-- Exact and prefix categories start from large preset constants and subtract length and position penalties. Each match type has its own position multiplier:
-  - Basename boundary: `-boundaryIndex * 6 - basename.length`
-  - Basename substring: `-substringIndex * 8 - basename.length`
-  - Path boundary: `-boundaryIndex * 4 - relativePath.length * 0.2`
-  - Path substring: `-substringIndex * 3 - relativePath.length * 0.1`
-  - Package boundary: `-boundaryIndex * 9`
-  - Package substring: `-substringIndex * 7`
-- Fuzzy matching rewards:
-  - each matched character
-  - matches near the start
-  - contiguous streaks
-  - boundary hits
-  - ending at the last character
-- Fuzzy matching penalizes:
-  - skipped gaps between matched characters
-  - long target strings
+- filename stem `querycompiler.test`;
+- module stem `querycompiler`;
+- acronym `qct`.
 
-After all tokens match:
+This lets explicit selection memory choose a test counterpart without making unrelated names such
+as `content-config.ts` equivalent to `config.ts`.
 
-- Add a query structure bonus when tokens land in multiple path segments and progress forward through the path.
-- Add an extra structure bonus when one token matches the package and another matches the basename.
-- Subtract a path length penalty of `0.08 * relativePath.length`.
+The mask is built from the same lowercased search path used by matching. That detail preserves
+recall for Unicode characters whose lowercase form introduces an ASCII letter.
 
-## Context Scoring
+## Query normalization
 
-After lexical filtering, the scorer adds context contributions:
+Production ranking:
 
-- Frecency:
-  - `round(log2(1 + frecencyScore) * multiplier)`
-  - uses the browse multiplier at 0 characters
-  - ramps to the query multiplier over the first 3 non-space characters
-- Git tracked state:
-  - tracked files get a boost
-  - ignored and untracked files get penalties
-  - these effects ramp from `0` to full strength over the first 3 non-space characters
-- Open tabs:
-  - open files get a boost
-  - this ramps from `0` to full strength over the first 3 non-space characters
-- Active file:
-  - the exact active file gets a boost
-  - this ramps from `0` to full strength over the first 3 non-space characters
-- Same package:
-  - files in the same package as the active file get a boost
-  - this ramps from `0` to full strength over the first 3 non-space characters
-- Directory proximity:
-  - same directory gets a strong boost
-  - otherwise shared leading directory segments get a smaller boost
-  - these boosts also ramp from `0` to full strength over the first 3 non-space characters
+1. trims outer whitespace;
+2. converts `\` to `/`;
+3. lowercases;
+4. splits on one or more whitespace characters.
 
-For an empty query, only the frecency contribution remains active.
+All tokens use AND semantics. A candidate missing any token is removed.
 
-The same-package boost is intentionally larger than a plain shared-prefix boost.
+Selection learning additionally applies Unicode NFKC normalization and collapses repeated
+whitespace before using a query as a persisted key.
 
-## Frecency
+## Safe incremental candidate reuse
 
-Frecency is persisted to disk and decays over time.
+`IncrementalSearchMatchCache` retains a small least-recently-used map of normalized queries to
+their complete lexical match arrays.
 
-- Default half-life comes from the active scoring preset. The balanced preset uses 10 days.
-- Implicit visits are recorded after the editor stays on a file for the dwell threshold. The balanced preset uses:
-  - `editorDwellMs = 900`
-  - `implicitOpenWeight = 1`
-- Explicit picker opens record a larger visit:
-  - `explicitOpenWeight = 2`
-- Duplicate visits inside the duplicate window are ignored:
-  - `duplicateVisitWindowMs = 15000`
-- The store flushes to disk after a short debounce:
-  - `flushDelayMs = 1500`
-- The persisted JSON keeps:
-  - `score`
-  - `referenceTime`
-  - `lastAccessed`
-  - `accessCount`
+If the next normalized query extends a cached query, the new search starts from that cached match
+array rather than the full workspace:
 
-Only useful entries are kept when persisting. Entries with a decayed score below `0.05` are dropped unless they were accessed within the last 4 half-life periods. After filtering, the store keeps at most `20000` records (sorted by current score).
-
-## Scoring Presets
-
-Five presets control the scoring parameters. The default is `balanced`.
-
-| Preset     | Half-life | Character                                                                        |
-| ---------- | --------- | -------------------------------------------------------------------------------- |
-| `balanced` | 10 days   | Prioritizes exact filename intent while keeping context boosts moderate          |
-| `exact`    | 7 days    | Biases heavily toward exact and prefix matches with lighter contextual reranking |
-| `recent`   | 21 days   | Pushes recently and explicitly opened files higher, especially while browsing    |
-| `nearby`   | 10 days   | Favors files close to the active editor, package, and directory tree             |
-| `fuzzy`    | 12 days   | Handles abbreviated and loose queries more aggressively                          |
-
-Key differences from `balanced`:
-
-- **exact**: Higher exact/prefix lexical scores, lower fuzzy bonuses, reduced frecency and context multipliers.
-- **recent**: Higher frecency multipliers (query: 220, browse: 360 vs 145/180), heavier visit weights (`implicitOpenWeight = 2`, `explicitOpenWeight = 4`), shorter dwell threshold (`editorDwellMs = 700`), and a shorter duplicate window (`duplicateVisitWindowMs = 8000`).
-- **nearby**: Strongest directory proximity boosts (`sameDirectoryQueryBoost = 220`, `sharedPrefixSegmentQueryBoost = 95`), higher open tab and active file boosts, and slightly elevated path-level lexical scores.
-- **fuzzy**: Highest fuzzy bonuses (`basenameFuzzyBonus = 2500`, `pathFuzzyBonus = 1500`), higher substring scores, and lower exact/prefix scores.
-
-All presets except `recent` share the default visit tracking parameters. Every preset value can be overridden per-user through `betterGoToFile.scoring.customPreset`.
-
-## Git Scoring
-
-Git contributes in two different ways.
-
-### 1. Git tracked state
-
-Tracked, ignored, and untracked state feed into the context pass directly. This is per-file state, not ancestor propagation.
-
-### 2. Git prior reranking
-
-Git priors are a separate reranking term:
-
-- Raw Git prior = contributor prior + `1.6 * session overlay prior`
-- Final Git score = `log1p(rawGitPrior) * 600 * ambiguity * queryStrength`
-- Ambiguity = `clamp(log1p(lexicalMatchCount) / log1p(500), 0, 1)`
-- `queryStrength = clamp(nonSpaceQueryLength / 3, 0, 1)`
-
-This means Git priors matter most when the lexical pass returns a broad ambiguous set.
-
-### Contributor prior
-
-Contributor scoring mixes four components with fixed weights:
-
-`total = 1.8 * areaPrior + 1.4 * filePrior + 1.0 * teamPrior + 0.8 * ownerPrior`
-
-- `areaPrior`: scoped area-prefix weights from teammate relationships
-- `filePrior`: exact file lineage weights for the contributor
-- `teamPrior`: teammate file lineage weights
-- `ownerPrior`: ownership share
-
-The important area-propagation rules are:
-
-- Git area propagation does **not** walk from the leaf file all the way to repo root.
-- The scope root is:
-  - the nearest package root, if one exists
-  - otherwise the top-level directory
-- Within that scope, the scorer keeps the full directory chain from the scope root to the file's parent directory.
-- Each ancestor allocation is weighted by:
-  - distance from the leaf directory, using `0.5^distanceFromLeaf`
-  - subtree breadth, using `1 / sqrt(subtreeFileCount(area))`
-- Those ancestor weights are normalized per file, so narrow feature directories get most of the mass and broad directories are heavily diluted.
-- Contributor area weights are accumulated with two decay rates — a fast half-life of 30 days and a slow half-life of 365 days. File lineage weights similarly use a fast half-life of 14 days and a slow half-life of 120 days.
-- After aggregation across commits, contributor area vectors are transformed with `log1p(weight) * inverseContributorFrequency(area)`, where the inverse-contributor-frequency term is BM25-like (`log(1 + (N - df + 0.5) / (df + 0.5))`) and downweights areas touched by many contributors.
-- Contributor relationship similarity is `0.7 * fast cosine + 0.3 * slow cosine`, then scaled by an activity factor and a soft broadness penalty of `1 / (1 + broadness)`.
-- The activity factor uses cosine decay: full weight for contributors active within the last 30 days, cosine-shaped decay from 30 to 120 days (`0.5 * (1 + cos(π * normalizedAge))`), and zero beyond 120 days.
-- Broadness itself is `clamp(0.7 * areaEntropy + 0.3 * noiseAverage, 0, 0.95)`, mixing the normalized entropy of the contributor's area distribution with a noise metric. Contributors who spread evenly across many areas get a higher broadness value and a stronger penalty.
-
-Example:
-
-- File: `packages/runtimes/web-app/src/react/workflows/editor/button.tsx`
-- Scope root: `packages/runtimes/web-app`
-- Area prefixes used for area scoring:
-  - `packages/runtimes/web-app`
-  - `packages/runtimes/web-app/src`
-  - `packages/runtimes/web-app/src/react`
-  - `packages/runtimes/web-app/src/react/workflows`
-  - `packages/runtimes/web-app/src/react/workflows/editor`
-
-The final normalized allocation leans hardest on `.../editor`, then `.../workflows`, while broad ancestors like `packages/runtimes/web-app` are kept but strongly diluted because they are both farther away and contain far more files.
-
-```mermaid
-flowchart LR
-    A[button.tsx] --> B[editor]
-    A --> C[workflows]
-    A --> D[react]
-    A --> E[src]
-    A --> F[package root]
-    B --> G[Highest weight<br>closest and smallest subtree]
-    C --> H[Still meaningful]
-    D --> I[More diluted]
-    E --> J[Heavily diluted]
-    F --> J
+```text
+c -> co -> component
 ```
 
-### Session overlay prior
+This is recall-safe because adding characters to the current query cannot make a file that failed
+the shorter prefix become a match. Deleting, replacing, or reordering text falls back to the
+narrowest compatible prefix or the full catalog.
 
-The live worktree overlay uses the same scoped full-chain dilution logic and the same subtree metadata, but its raw per-file weights come from current Git activity:
+Ignored files are included in cached lexical membership even when hidden from the current display.
+Changing visibility therefore cannot poison an exact-query cache entry.
 
-- branch-unique files: `0.85`
-- modified files: `1.1`
-- staged files: `1.3`
-- untracked files: `0.6`
+Replacing the catalog atomically clears the cache.
 
-Those weights are summed per file and then allocated across the same scoped ancestor chain, so a broad directory only picks up a small share unless the worktree is concentrated there.
+## Fast lexical rejection
 
-## Gitignored Visibility
+### Letter-presence mask
 
-Ignored files are hidden by default unless the query looks specific.
+Before substring or fuzzy work, the ranker computes the query's ASCII-letter mask. A candidate is
+discarded if its precomputed mask lacks any required bit.
 
-In `auto` mode, ignored files are only shown for exact filename queries that include an extension, such as:
+The mask ignores order, multiplicity, digits, punctuation, and non-ASCII code points. It is only a
+necessary-condition filter, never the final matcher.
 
-- `.env.local`
-- `Button.swift`
-- `button.component.tsx`
+### Selective token plan
 
-Broader queries such as `button`, `mobile button`, or `src/button.tsx` still keep ignored files hidden.
+Token membership is commutative, so longer tokens are tested first as a cheap proxy for
+selectivity. The user's original order is retained separately for path-structure scoring.
+
+This often rejects a candidate on the rare token before running work for a generic token.
+
+### Repeated-token validation
+
+A query such as `risk risk` must consume two distinct path occurrences. After the fast token pass,
+repeated-token queries use the structured lexical aligner, which enumerates useful occurrences and
+uses dynamic programming to select monotonically ordered, non-overlapping ranges.
+
+One occurrence can never satisfy the same repeated token twice.
+
+## Per-token match hierarchy
+
+For each candidate and token, matching stops at the first applicable category:
+
+| Order | Match kind                | Example or behavior                                    |
+| ----: | ------------------------- | ------------------------------------------------------ |
+|     1 | Basename exact            | `button.tsx` → `button.tsx`                            |
+|     2 | Filename-stem exact       | `button` → `button.tsx`                                |
+|     3 | Module-family stem exact  | `querycompiler` → `queryCompiler.test.ts`              |
+|     4 | Full-path exact           | `src/search/config.ts` → the complete path             |
+|     5 | Full-path prefix          | Used only when the token expresses path intent         |
+|     6 | Basename prefix           | `button` → `button-grid.tsx`                           |
+|     7 | Basename boundary         | Separator or lower-to-upper camel-case boundary        |
+|     8 | Basename acronym          | `qc` → `QueryCompiler`; `hs` → `HTTPServer`            |
+|     9 | Basename substring        | Lower-value containment                                |
+|    10 | Package exact/prefix/etc. | Matches the basename of the nearest package root       |
+|    11 | Full-path boundary        | Boundary match elsewhere in the path                   |
+|    12 | Full-path substring       | Lower-value path containment                           |
+|    13 | Basename fuzzy            | Ordered-character subsequence                          |
+|    14 | Package fuzzy             | Ordered-character subsequence against the package name |
+|    15 | Full-path fuzzy           | Final ordered-character fallback                       |
+
+Boundary matching recognizes:
+
+- start of value;
+- `/`, `\`, `-`, `_`, `.`, or space;
+- a lower-case/digit to upper-case camel transition.
+
+Acronym extraction additionally splits an upper-case run followed by a capitalized word, such as
+`HTTP|Server`. The basename acronym excludes the final extension. `foo.ts` therefore has acronym
+`f`, not `ft`.
+
+## Fuzzy scoring
+
+Fuzzy matching is an ordered-character subsequence. It rewards:
+
+- each matched character;
+- an early start;
+- contiguous streaks;
+- boundary hits;
+- ending on the target's final character.
+
+It penalizes:
+
+- skipped gaps;
+- a late start;
+- excess target length.
+
+Fuzzy matches remain available for abbreviated input, but their base tier is far below exact,
+stem, prefix, and boundary intent in the balanced and exact presets.
+
+## Multi-token structure
+
+After every token matches, the scorer:
+
+- rewards tokens landing in multiple path segments;
+- rewards forward movement through the path;
+- penalizes reversed or non-progressing path order;
+- rewards a package token paired with a basename token;
+- subtracts a small full-path length penalty.
+
+Membership is still AND-based, so a reversed query can match when every token is present. It simply
+loses to a candidate matching the user's structural order.
+
+## Context scoring
+
+Context is added after lexical filtering.
+
+### Frecency
+
+Frecency uses time-decayed visits and a logarithmic score transform. The active preset controls:
+
+- half-life;
+- browse and non-empty-query multipliers;
+- dwell threshold for implicit visits;
+- implicit and explicit open weights;
+- duplicate-visit window.
+
+The empty browse view uses only frecency. Non-empty queries interpolate from the browse multiplier
+to the query multiplier over the first three non-space characters.
+
+The store is bounded to 20,000 persisted records. Cold records are pruned, writes are debounced,
+and mutations arriving during an in-flight write are preserved for the next atomic snapshot.
+
+### Query-selection memory
+
+Selecting a file records:
+
+- the exact normalized query;
+- bounded meaningful token forms;
+- bounded character prefixes of the full query and tokens.
+
+Exact forms receive full weight; generated token and prefix forms receive lower weights. Lookup is
+an O(1) map access on the typing path—no fuzzy learning lookup occurs during ranking.
+
+Defaults:
+
+- 30-day half-life;
+- at most 8 candidate associations per query;
+- at most 12 forms recorded per selection;
+- at most 4,096 total associations.
+
+Pinned associations receive a fixed strong score and do not decay out. The Ranking Preferences
+command can pin, unpin, delete, or reset records.
+
+Unlike active/open/directory signals, a learned query association is not tapered by short-query
+length. Its bounded and logarithmic contribution is intentional.
+
+### Editor and Git-tracking context
+
+For a non-empty query, the following signals ramp from zero to full strength over the first three
+non-space characters:
+
+- tracked boost;
+- ignored and untracked penalties;
+- open-file boost;
+- active-file boost;
+- same-package boost;
+- same-directory boost;
+- shared leading-directory segments.
+
+Multi-root identities include the owning workspace folder. A same relative path in two roots does
+not share frecency, learning, package, or active-file identity accidentally.
+
+These editor-context values are not lexical-confidence-gated. Their configured score scale and the
+large gaps among lexical tiers protect explicit intent. The additional confidence gate described
+next applies specifically to repository priors.
+
+## Lexical confidence and repository priors
+
+VS Code/Cursor can supply a contributor prior and a current-worktree session prior. Neovim does not
+currently construct those two signals.
+
+The scorer does not use total result count as its ambiguity measure. A decisive exact match should
+not become "ambiguous" merely because 100,000 weak fuzzy files exist.
+
+Instead it retains the best and runner-up lexical scores and derives:
+
+- the lexical score gap;
+- a score temperature proportional to the top score;
+- a bounded ambiguity scale;
+- an absolute contextual score cap.
+
+The raw repository prior is transformed logarithmically, multiplied by short-query strength, then
+both scaled and clamped by lexical confidence.
+
+Consequences:
+
+- a near tie can be reordered by strong local repository evidence;
+- a clear exact/stem winner leaves little or no room for the prior;
+- a pathological outlier prior cannot jump across a protected lexical gap;
+- a huge weak tail does not weaken a decisive winner.
+
+The underlying contributor and session models are documented in
+[Contributor intelligence](contributor-intelligence.md).
+
+## Gitignored visibility
+
+Visibility is applied inside the shared `SearchEngine`, before visible ranking but without
+corrupting incremental lexical caches.
+
+- `hide`: never display ignored files;
+- `show`: make indexed ignored files eligible for every query;
+- `auto`: reveal directly indexed ignored files only for an exact filename query containing an
+  extension.
+
+Examples accepted by `auto` include `.env.local` and `button.component.tsx`. Queries such as
+`button`, `src/button.tsx`, or `mobile button` keep ignored files hidden.
+
+## Bounded top-K selection
+
+The picker normally displays at most 200 VS Code/Cursor results or 100 Neovim results.
+
+Sorting every lexical match would cost `O(n log n)` even though only the first K rows are visible.
+Production ranking instead maintains a bounded worst-first heap:
+
+- scan time: `O(n log K)`;
+- retained ranked memory: `O(K)`;
+- final heap sort: `O(K log K)`.
+
+The complete lexical match array is still retained for safe prefix reuse. Tests assert that every
+bounded result equals the same prefix of a full ordering and that exact ties remain deterministic.
+
+## Quality evaluation
+
+`evaluateSearchQuality` replays every non-empty prefix of labeled query scenarios without
+publishing anything to an editor. It reports:
+
+- mean reciprocal rank;
+- success at 1, 3, and 10;
+- first keystroke reaching top 1/3/10;
+- median and p95 prefix latency;
+- adjacent-prefix top-result volatility.
+
+A caller may provide a shadow ranker to compare a proposed model against production over the same
+chronological scenarios. Learning order remains explicit and outside the evaluator.
+
+The publication invariant is intentionally stricter than the volatility metric: results may differ
+between two different input revisions, but one revision cannot republish itself.
+
+## Performance benchmarks
+
+### Synthetic scorer benchmark
+
+```sh
+bun run bench:search --assert
+```
+
+The benchmark generates 4,000, 50,000, and 100,000 immutable candidates and measures median:
+
+- broad one-character full-pool search;
+- selective full-pool search;
+- forward and reversed two-token search;
+- zero-hit search;
+- final incremental-prefix search.
+
+`--assert` enforces deliberately padded CI budgets rather than machine-specific marketing numbers.
+
+### Current workspace pipeline
+
+VS Code/Cursor exposes `Better Go To File: Benchmark This Workspace`. It:
+
+- builds representative query shapes from the captured index;
+- measures the scorer and the full item-projection pipeline separately;
+- reports cold, median, p95, and maximum duration;
+- yields between samples and supports cancellation;
+- writes detailed per-query rows to the Better Go To File output channel.
+
+The command uses an immutable entry snapshot and does not modify learning or visible search
+results.
+
+## Scoring presets
+
+Five presets change lexical/context weights and visit behavior:
+
+- `balanced`;
+- `exact`;
+- `recent`;
+- `nearby`;
+- `fuzzy`.
+
+The active preset and optional sanitized override produce one immutable ranking configuration for
+a picker revision. See [Scoring presets and custom scoring](configuration.md#scoring-presets) for
+the complete user-facing configuration.
 
 ## Scoring CLI
 
-```bash
+The CLI runs the same local scorer against any repository without opening an extension host.
+
+```sh
 bun run score -- --help
 ```
 
-Show all local scoring commands.
+Rank a query:
 
-```bash
-bun run score:search -- --repo /Users/braden/Development/Phoenix --limit 10 button
+```sh
+bun run score:search -- --repo /path/to/repository --limit 10 queryCompiler
 ```
 
-Rank the top matches for a query.
+Include detailed lexical, context, learning, and repository contributions:
 
-```bash
-bun run score:search -- --repo /Users/braden/Development/Phoenix --debug button
+```sh
+bun run score:search -- --repo /path/to/repository --debug queryCompiler
 ```
 
-Print score breakdowns with lexical, context, frecency, and Git-prior contributions.
+Explain one path and its neighboring ranks:
 
-```bash
-bun run score:explain -- --repo /Users/braden/Development/Phoenix button path/to/file.tsx
+```sh
+bun run score:explain -- --repo /path/to/repository queryCompiler src/queryCompiler.ts
 ```
 
-Explain why one file ranked where it did and show nearby neighbors.
+Useful controls include:
 
-```bash
-bun run score:search -- --repo /Users/braden/Development/Phoenix --frecencyFile /path/to/frecency.json --contributorEmail you@example.com --debug button
-```
+- `--preset`;
+- `--customPreset`;
+- `--activePath`;
+- repeated/comma-separated `--openPath`;
+- `--gitignored`;
+- `--contributorName` and `--contributorEmail`;
+- `--frecencyFile` or `--noFrecency`.
 
-Override the frecency snapshot or contributor identity for a debugging run.
-
-```bash
-bun run score:search -- --repo /Users/braden/Development/Phoenix --noFrecency button
-```
-
-Disable persisted frecency to isolate lexical and Git effects.
+The CLI auto-discovers compatible local frecency and contributor snapshots when available.
